@@ -17,20 +17,26 @@ public class EtherCATService : IDisposable
     private GCHandle _ioMapHandle;
     private Task? _cyclicTask;
     private CancellationTokenSource? _cts;
-    private CancellationTokenSource? _moveCts; // 이동 명령 취소용 토큰
-    private ushort _currentControlword;
-    public ushort CurrentControlword => _currentControlword;
-    private bool _isReadingErrorCode;
+    
+    // [변경] 3축 지원을 위한 배열 구조
+    public const int AxisCount = 3;
+    private CancellationTokenSource?[] _moveCts = new CancellationTokenSource?[AxisCount];
+    private ushort[] _controlWords = new ushort[AxisCount];
+    private bool[] _isReadingErrorCode = new bool[AxisCount];
+    private int _activeAxisCount = 0; // 실제 연결되어 활성화된 축 수
+    public int ActiveAxisCount => _activeAxisCount; // [추가] UI 바인딩용 속성
+    public double SpeedOverride { get; set; } = 100.0; // [추가] 속도 오버라이드 (0~100%)
+    public ServoParameters[] AxesParameters { get; } = Enumerable.Range(0, AxisCount).Select(_ => new ServoParameters()).ToArray();
 
-    public ServoStatus Status { get; } = new();
+    public ServoStatus[] AxesStatus { get; } = Enumerable.Range(0, AxisCount).Select(_ => new ServoStatus()).ToArray();
+    
     private readonly object _logLock = new();
     private readonly List<string> _logs = new();
     public List<string> Logs { get { lock (_logLock) return new List<string>(_logs); } }
     public bool IsConnected => _isInitialized;
     public event Action? OnStatusUpdated;
 
-    // [추가] 요청하신 형식대로 상태를 표시하는 속성 (UI 바인딩용)
-    public string DriveStatusSummary => $"Statusword: 0x{Status.Statusword:X4} ,, Controlword: 0x{_currentControlword:X4} ,, Error Code: 0x{Status.ErrorCode:X4}";
+    public string GetDriveStatusSummary(int axis) => $"Statusword: 0x{AxesStatus[axis].Statusword:X4} ,, Controlword: 0x{_controlWords[axis]:X4} ,, Error Code: 0x{AxesStatus[axis].ErrorCode:X4}";
 
     public void AddLogEntry(string msg) => AddLog(msg);
 
@@ -61,9 +67,18 @@ public class EtherCATService : IDisposable
 
                 int slaveCount = SoemInterop.ec_config_init(0);
                 AddLog($"슬레이브: {slaveCount}개");
-                if (slaveCount <= 0)
+                
+                // [수정] 슬레이브 수가 부족해도 연결 진행
+                _activeAxisCount = (slaveCount > AxisCount) ? AxisCount : slaveCount;
+
+                if (slaveCount < AxisCount)
                 {
-                    AddLog("❌ 슬레이브를 찾을 수 없거나 설정에 실패했습니다.");
+                    AddLog($"⚠️ 경고: 슬레이브 수가 부족합니다. (발견: {slaveCount}, 설정: {AxisCount}) - 연결된 드라이브만 제어합니다.");
+                }
+                
+                if (_activeAxisCount == 0)
+                {
+                    AddLog("❌ 연결된 슬레이브가 없습니다.");
                     Disconnect();
                     return false;
                 }
@@ -88,11 +103,14 @@ public class EtherCATService : IDisposable
                 // Explicit PDO mapping to match manual: RxPDO(0x1600) = Controlword, Target Position; TxPDO(0x1A00) = Statusword, Position/Velocity Actual
                 if (EnableManualPdoMapping)
                 {
-                    if (!ConfigurePdoMapping(1))
+                    for (int i = 0; i < _activeAxisCount; i++)
                     {
-                        AddLog("❌ PDO 수동 매핑 실패 - 연결을 중단합니다.");
-                        Disconnect();
-                        return false;
+                        if (!ConfigurePdoMapping((ushort)(i + 1)))
+                        {
+                            AddLog($"❌ Axis {i + 1} PDO 수동 매핑 실패 - 연결을 중단합니다.");
+                            Disconnect();
+                            return false;
+                        }
                     }
                 }
 
@@ -128,7 +146,7 @@ public class EtherCATService : IDisposable
                 // Pre-check: read Statusword / Error code via SDO
                 LogSlaveState("PRE-OP 상태 확인");
 
-                ushort sdoSw = ReadU16(1, 0x6041, 0x00);
+                ushort sdoSw = ReadU16(1, 0x6041, 0x00); // Check Axis 1 only for log
                 ushort sdoErr = ReadU16(1, 0x603F, 0x00);
                 ushort alStatus = GetHardwareAlStatus(1);
                 AddLog($"SDO Statusword=0x{sdoSw:X4}, ErrorCode=0x{sdoErr:X4}, ALStatus=0x{alStatus:X4}");
@@ -274,34 +292,51 @@ public class EtherCATService : IDisposable
                         {
                             fixed (byte* p = _ioMap)
                             {
-                                // Write RxPDO (Master -> Slave)
-                                *(ushort*)p = _currentControlword;
-                                *(int*)(p + 2) = Status.TargetPosition;
+                                // [변경] 3축 루프 처리
+                                // 가정: ec_config_map은 Output을 먼저 배치하고 Input을 배치함.
+                                // 각 축당 6바이트(Control 2 + TargetPos 4) Output, 6바이트(Status 2 + ActualPos 4) Input
+                                // Output Offset: Axis 0 -> 0, Axis 1 -> 6, Axis 2 -> 12
+                                // Input Offset:  Axis 0 -> 18, Axis 1 -> 24, Axis 2 -> 30 (Total Output 18 bytes 뒤)
+                                
+                                int outputBase = 0;
+                                int inputBase = _activeAxisCount * 6; 
+
+                                for (int i = 0; i < _activeAxisCount; i++)
+                                {
+                                    // Write RxPDO (Master -> Slave)
+                                    *(ushort*)(p + outputBase + (i * 6)) = _controlWords[i];
+                                    *(int*)(p + outputBase + (i * 6) + 2) = AxesStatus[i].TargetPosition;
+                                }
 
                                 // Send & Receive
                                 SoemInterop.ec_send_processdata();
                                 SoemInterop.ec_receive_processdata(2000);
 
-                                // Read TxPDO (Slave -> Master)
-                                // Offset 6: Statusword, Offset 8: Actual Position
-                                ushort sw = *(ushort*)(p + 6);
-                                Status.Statusword = sw;
-                                Status.CurrentPosition = *(int*)(p + 8);
-                                Status.LastUpdate = DateTime.Now;
-                                UpdateStatusFlags(sw);
+                                for (int i = 0; i < _activeAxisCount; i++)
+                                {
+                                    // Read TxPDO (Slave -> Master)
+                                    ushort sw = *(ushort*)(p + inputBase + (i * 6));
+                                    AxesStatus[i].Statusword = sw;
+                                    AxesStatus[i].CurrentPosition = *(int*)(p + inputBase + (i * 6) + 2);
+                                    AxesStatus[i].LastUpdate = DateTime.Now;
+                                    UpdateStatusFlags(i, sw);
+                                }
                             }
                         }
 
-                        // [추가] Fault 발생 시 ErrorCode가 0이라면 자동으로 읽어옵니다.
-                        // CS4004 에러 수정: unsafe 블록 밖으로 이동
-                        if (Status.IsFault && Status.ErrorCode == 0 && !_isReadingErrorCode)
+                        // [변경] 각 축별 에러 코드 자동 조회
+                        for (int i = 0; i < _activeAxisCount; i++)
                         {
-                            _isReadingErrorCode = true;
-                            Task.Run(async () =>
+                            if (AxesStatus[i].IsFault && AxesStatus[i].ErrorCode == 0 && !_isReadingErrorCode[i])
                             {
-                                try { await ReadStatusAsync(); }
-                                finally { _isReadingErrorCode = false; }
-                            });
+                                int axisIdx = i;
+                                _isReadingErrorCode[axisIdx] = true;
+                                Task.Run(async () =>
+                                {
+                                    try { await ReadStatusAsync(axisIdx); }
+                                    finally { _isReadingErrorCode[axisIdx] = false; }
+                                });
+                            }
                         }
                     }
                     OnStatusUpdated?.Invoke();
@@ -328,242 +363,386 @@ public class EtherCATService : IDisposable
 
     // [UI 요청] 간소화된 제어 버튼을 위한 고수준 메서드
 
-    public async Task ServoOnAsync()
+    public async Task ServoOnAsync(int axis)
     {
-        await EnableServoSequenceAsync();
+        if (axis >= _activeAxisCount) return;
+        await EnableServoSequenceAsync(axis);
     }
 
-    public async Task ServoOffAsync()
+    public async Task ServoOffAsync(int axis)
     {
-        AddLog("서보 OFF (Shutdown) 요청...");
-        _currentControlword = 6; // Shutdown (Ready to Switch On 상태로 전환)
+        if (axis >= _activeAxisCount) return;
+        AddLog($"[Axis {axis}] 서보 OFF (Shutdown) 요청...");
+        _controlWords[axis] = 6; // Shutdown (Ready to Switch On 상태로 전환)
         await Task.Delay(100);
         
         // 상태가 여전히 Operation Enabled라면 강제 Disable
-        if (Status.State == DriveState.OperationEnabled || Status.State == DriveState.SwitchedOn)
+        if (AxesStatus[axis].State == DriveState.OperationEnabled || AxesStatus[axis].State == DriveState.SwitchedOn)
         {
-             _currentControlword = 0; // Disable Voltage
-             AddLog("서보 OFF (Disable Voltage) 강제 전환");
+             _controlWords[axis] = 0; // Disable Voltage
+             AddLog($"[Axis {axis}] 서보 OFF (Disable Voltage) 강제 전환");
         }
-        AddLog("✅ 서보 OFF 완료");
+        AddLog($"✅ [Axis {axis}] 서보 OFF 완료");
     }
 
-    public async Task FaultResetAsync()
+    public async Task FaultResetAsync(int axis)
     {
-        AddLog("Fault Reset 시퀀스 시작...");
+        if (axis >= _activeAxisCount) return;
+        AddLog($"[Axis {axis}] Fault Reset 시퀀스 시작...");
         // 1. Reset Bit (Bit 7) On (Rising Edge)
-        _currentControlword |= 0x80;
+        _controlWords[axis] |= 0x80;
         await Task.Delay(200);
         // 2. Reset Bit Off
-        _currentControlword &= 0xFF7F; // Clear Bit 7
-        AddLog("Fault Reset 신호 전송 완료 (결과 확인 필요)");
+        _controlWords[axis] &= 0xFF7F; // Clear Bit 7
+        AddLog($"[Axis {axis}] Fault Reset 신호 전송 완료 (결과 확인 필요)");
     }
 
     // 내부 시퀀스용 메서드 (UI 직접 호출 지양)
-    private void SendShutdown() { _currentControlword = 6; }
-    private void SendSwitchOn() { _currentControlword = 7; }
-    private void SendEnableOperation() { _currentControlword = 15; }
-    private void SendFaultReset() { _currentControlword = 128; }
+    private void SendShutdown(int axis) { _controlWords[axis] = 6; }
+    private void SendSwitchOn(int axis) { _controlWords[axis] = 7; }
+    private void SendEnableOperation(int axis) { _controlWords[axis] = 15; }
+    private void SendFaultReset(int axis) { _controlWords[axis] = 128; }
 
-    public async Task EnableServoSequenceAsync()
+    public async Task EnableServoSequenceAsync(int axis)
     {
+        if (axis >= _activeAxisCount) return;
+        ushort slave = (ushort)(axis + 1);
         // CRITICAL: Set Operation Mode FIRST before state transitions
-        AddLog("Operation Mode 설정 중 (CSP = 8)...");
+        AddLog($"[Axis {axis}] Operation Mode 설정 중 (CSP = 8)...");
         byte[] mode = [8];  // 8 = Cyclic Synchronous Position
         int wkc;
         lock (_soemLock)
         {
-            wkc = SoemInterop.ec_SDOwrite(1, 0x6060, 0, 0, 1, mode, 5000000);
+            wkc = SoemInterop.ec_SDOwrite(slave, 0x6060, 0, 0, 1, mode, 5000000);
         }
         if (wkc <= 0)
         {
-            AddLog("❌ Operation Mode 설정 실패");
+            AddLog($"❌ [Axis {axis}] Operation Mode 설정 실패");
             return;
         }
         await Task.Delay(300);  // Wait for mode to stabilize
 
         // [Safety] Sync Target Position to Current Position to prevent jump
-        Status.TargetPosition = Status.CurrentPosition;
-        AddLog($"Target Position 초기화: {Status.TargetPosition}");
+        AxesStatus[axis].TargetPosition = AxesStatus[axis].CurrentPosition;
+        AddLog($"[Axis {axis}] Target Position 초기화: {AxesStatus[axis].TargetPosition}");
 
-        AddLog("서보 ON 시퀀스 시작...");
+        AddLog($"[Axis {axis}] 서보 ON 시퀀스 시작...");
         // 1) Fault reset if needed
-        if (Status.IsFault)
+        if (AxesStatus[axis].IsFault)
         {
-            AddLog("Fault Reset 진행...");
-            SendFaultReset();
-            if (!await WaitForStateAsync(DriveState.SwitchOnDisabled, 2000))
+            AddLog($"[Axis {axis}] Fault Reset 진행...");
+            SendFaultReset(axis);
+            if (!await WaitForStateAsync(axis, DriveState.SwitchOnDisabled, 2000))
             {
-                AddLog("❌ Fault Reset 실패");
+                AddLog($"❌ [Axis {axis}] Fault Reset 실패");
                 return;
             }
         }
 
         // 2) Shutdown -> Ready to Switch On
-        SendShutdown();
-        if (!await WaitForStateAsync(DriveState.ReadyToSwitchOn, 2000))
+        SendShutdown(axis);
+        if (!await WaitForStateAsync(axis, DriveState.ReadyToSwitchOn, 2000))
         {
-            AddLog("❌ Ready to Switch On 도달 실패");
+            AddLog($"❌ [Axis {axis}] Ready to Switch On 도달 실패");
             return;
         }
 
         // 3) Switch On -> Switched On
-        SendSwitchOn();
-        if (!await WaitForStateAsync(DriveState.SwitchedOn, 2000))
+        SendSwitchOn(axis);
+        if (!await WaitForStateAsync(axis, DriveState.SwitchedOn, 2000))
         {
-            AddLog("❌ Switched On 도달 실패");
+            AddLog($"❌ [Axis {axis}] Switched On 도달 실패");
             return;
         }
 
         // 4) Enable Operation -> Operation Enabled
-        SendEnableOperation();
-        if (!await WaitForStateAsync(DriveState.OperationEnabled, 2000))
+        SendEnableOperation(axis);
+        if (!await WaitForStateAsync(axis, DriveState.OperationEnabled, 2000))
         {
-            AddLog("❌ Operation Enabled 도달 실패");
+            AddLog($"❌ [Axis {axis}] Operation Enabled 도달 실패");
             return;
         }
-        AddLog("✅ 서보 ON 시퀀스 완료");
+        AddLog($"✅ [Axis {axis}] 서보 ON 시퀀스 완료");
     }
 
-    public async Task<bool> PerformHomingAsync()
+    public async Task<bool> PerformHomingAsync(int axis)
     {
-        AddLog("🏠 원점 복귀(Homing) 시퀀스 시작...");
+        if (axis >= _activeAxisCount) return false;
+        ushort slave = (ushort)(axis + 1);
+        AddLog($"🏠 [Axis {axis}] 원점 복귀(Homing) 시퀀스 시작...");
 
         // 1. Operation Mode = 6 (Homing)
-        if (!WriteU8(1, 0x6060, 0, 6))
+        if (!WriteU8(slave, 0x6060, 0, 6))
         {
-            AddLog("❌ Homing Mode 설정 실패");
+            AddLog($"❌ [Axis {axis}] Homing Mode 설정 실패");
             return false;
         }
 
         // [추가] Homing Method 명시적 설정 (35 = 현재 위치를 원점으로 설정)
         // 이 설정이 없으면 드라이브 기본값(보통 33/34: Z상 검출)으로 동작하여 모터가 회전할 수 있음
-        if (!WriteU8(1, 0x6098, 0, 35))
+        if (!WriteU8(slave, 0x6098, 0, 35))
         {
-            AddLog("❌ Homing Method(0x6098) 설정 실패");
+            AddLog($"❌ [Axis {axis}] Homing Method(0x6098) 설정 실패");
             return false;
         }
         
         // 모드 변경 대기
         await Task.Delay(200);
-        if (ReadU8(1, 0x6061, 0) != 6)
+        if (ReadU8(slave, 0x6061, 0) != 6)
         {
-            AddLog("❌ Homing Mode 전환 확인 실패");
+            AddLog($"❌ [Axis {axis}] Homing Mode 전환 확인 실패");
             return false;
         }
 
         // 2. Start Homing (Controlword Bit 4)
         // Enable Operation (0xF) + Start Homing (0x10) = 0x1F
-        _currentControlword = 0x1F;
-        AddLog("Homing 시작 명령 전송...");
+        _controlWords[axis] = 0x1F;
+        AddLog($"[Axis {axis}] Homing 시작 명령 전송...");
 
         // 3. Wait for Completion
         // Statusword: Bit 12 (Homing Attained), Bit 13 (Homing Error)
         for (int i = 0; i < 300; i++) // 30 seconds timeout
         {
-            if (Status.IsFault)
+            if (AxesStatus[axis].IsFault)
             {
-                AddLog("❌ Homing 중 Fault 발생");
+                AddLog($"❌ [Axis {axis}] Homing 중 Fault 발생");
                 return false;
             }
-            if ((Status.Statusword & 0x2000) != 0) // Bit 13: Homing Error
+            if ((AxesStatus[axis].Statusword & 0x2000) != 0) // Bit 13: Homing Error
             {
-                AddLog("❌ Homing Error 발생");
+                AddLog($"❌ [Axis {axis}] Homing Error 발생");
                 return false;
             }
-            if ((Status.Statusword & 0x1000) != 0) // Bit 12: Homing Attained
+            if ((AxesStatus[axis].Statusword & 0x1000) != 0) // Bit 12: Homing Attained
             {
-                AddLog("✅ 원점 복귀 완료 (Homing Attained)");
-                _currentControlword = 0x0F; // Stop Homing bit, keep enabled
+                AddLog($"✅ [Axis {axis}] 원점 복귀 완료 (Homing Attained)");
+                _controlWords[axis] = 0x0F; // Stop Homing bit, keep enabled
 
                 // [수정] Homing 완료 후 위치 제어(CSP) 모드로 복귀해야 다시 이동 가능
                 // 1. 현재 위치를 목표 위치로 동기화 (급발진 방지)
-                Status.TargetPosition = Status.CurrentPosition;
+                AxesStatus[axis].TargetPosition = AxesStatus[axis].CurrentPosition;
 
                 // 2. CSP 모드(8)로 전환
-                AddLog("CSP 모드(8)로 복귀 중...");
-                if (WriteU8(1, 0x6060, 0, 8))
+                AddLog($"[Axis {axis}] CSP 모드(8)로 복귀 중...");
+                if (WriteU8(slave, 0x6060, 0, 8))
                 {
                     await Task.Delay(200); // 모드 전환 대기
                 }
-                else AddLog("❌ CSP 모드 설정 실패");
+                else AddLog($"❌ [Axis {axis}] CSP 모드 설정 실패");
 
                 return true;
             }
             await Task.Delay(100);
         }
-        AddLog("❌ Homing 타임아웃");
+        AddLog($"❌ [Axis {axis}] Homing 타임아웃");
         return false;
     }
 
-    public void SetTargetPosition(int position) => Status.TargetPosition = position;
+    public void SetTargetPosition(int axis, int position) => AxesStatus[axis].TargetPosition = position;
 
-    public async Task ReadStatusAsync()
+    public async Task ReadStatusAsync(int axis)
     {
-        AddLog("🔍 상세 상태 조회 (SDO)...");
+        if (axis >= _activeAxisCount) return;
+        ushort slave = (ushort)(axis + 1);
+        AddLog($"🔍 [Axis {axis}] 상세 상태 조회 (SDO)...");
         byte[] data = new byte[2];
         int size = 2;
         
         // 1. Error Code (0x603F)
-        lock (_soemLock) SoemInterop.ec_SDOread(1, 0x603F, 0, 0, ref size, data, 100000);
+        lock (_soemLock) SoemInterop.ec_SDOread(slave, 0x603F, 0, 0, ref size, data, 100000);
         ushort errCode = BitConverter.ToUInt16(data, 0);
-        Status.ErrorCode = errCode;
+        AxesStatus[axis].ErrorCode = errCode;
 
         // 2. AL Status Code
-        ushort alStatus = GetHardwareAlStatus(1);
+        ushort alStatus = GetHardwareAlStatus(slave);
 
-        AddLog($"[상태 조회] ErrorCode: 0x{errCode:X4}, ALStatus: 0x{alStatus:X4}");
-        AddLog($"[상태 조회] {DriveStatusSummary} ,, OpMode: {ReadU8(1, 0x6061, 0)}");
+        AddLog($"[Axis {axis}] ErrorCode: 0x{errCode:X4}, ALStatus: 0x{alStatus:X4}");
+        AddLog($"[Axis {axis}] {GetDriveStatusSummary(axis)} ,, OpMode: {ReadU8(slave, 0x6061, 0)}");
     }
 
-    public async Task MoveToPositionAsync(int targetPos, int velocity)
+    public async Task ApplyParametersAsync(int axis)
     {
-        if (!Status.IsOperationEnabled)
+        if (axis >= _activeAxisCount)
         {
-            AddLog("❌ 서보가 켜져있지 않습니다 (Operation Enabled 필요)");
+            AddLog($"❌ [Axis {axis}] 연결되지 않은 축입니다.");
+            return;
+        }
+
+        ushort slave = (ushort)(axis + 1);
+        var p = AxesParameters[axis];
+        
+        AddLog($"[Axis {axis}] 파라미터(SDO) 쓰기 시작...");
+
+        bool ok = true;
+        // 1. Gear Ratio (0x6091)
+        ok &= WriteU32(slave, 0x6091, 0x01, p.GearRatioNum);
+        ok &= WriteU32(slave, 0x6091, 0x02, p.GearRatioDen);
+        
+        // 2. Profile Accel/Decel (0x6083, 0x6084)
+        ok &= WriteU32(slave, 0x6083, 0x00, p.ProfileAccel);
+        ok &= WriteU32(slave, 0x6084, 0x00, p.ProfileDecel);
+
+        // 3. Software Position Limit (0x607D) - INT32 cast to UINT32
+        ok &= WriteU32(slave, 0x607D, 0x01, unchecked((uint)p.SoftLimitMin));
+        ok &= WriteU32(slave, 0x607D, 0x02, unchecked((uint)p.SoftLimitMax));
+
+        if (ok) AddLog($"✅ [Axis {axis}] 파라미터 적용 완료");
+        else AddLog($"⚠️ [Axis {axis}] 일부 파라미터 적용 실패 (로그 확인)");
+    }
+
+    public async Task ReadParametersAsync(int axis)
+    {
+        if (axis >= _activeAxisCount) return;
+        ushort slave = (ushort)(axis + 1);
+        var p = AxesParameters[axis];
+        
+        AddLog($"[Axis {axis}] 파라미터(SDO) 읽기 시작...");
+
+        // 1. Gear Ratio (0x6091)
+        p.GearRatioNum = ReadU32(slave, 0x6091, 0x01);
+        p.GearRatioDen = ReadU32(slave, 0x6091, 0x02);
+        
+        // 2. Profile Accel/Decel (0x6083, 0x6084)
+        p.ProfileAccel = ReadU32(slave, 0x6083, 0x00);
+        p.ProfileDecel = ReadU32(slave, 0x6084, 0x00);
+
+        // 3. Software Position Limit (0x607D)
+        p.SoftLimitMin = (int)ReadU32(slave, 0x607D, 0x01);
+        p.SoftLimitMax = (int)ReadU32(slave, 0x607D, 0x02);
+
+        AddLog($"✅ [Axis {axis}] 파라미터 읽기 완료");
+    }
+
+    public async Task SaveParametersToEepromAsync(int axis)
+    {
+        if (axis >= _activeAxisCount) return;
+
+        // [개선] 저장 버튼 클릭 시 현재 UI 값을 먼저 드라이브에 적용(Apply)합니다.
+        // 이를 통해 사용자가 Apply를 누르는 것을 깜빡해도 변경된 값이 저장되도록 합니다.
+        await ApplyParametersAsync(axis);
+
+        ushort slave = (ushort)(axis + 1);
+        AddLog($"[Axis {axis}] EEPROM 저장 요청 (0x1010:01)...");
+        
+        // 0x65766173 = 'save' (Little Endian)
+        if (WriteU32(slave, 0x1010, 0x01, 0x65766173))
+        {
+             AddLog($"✅ [Axis {axis}] EEPROM 저장 완료 (전원 재인가 시 유지됨)");
+        }
+        else
+        {
+             AddLog($"❌ [Axis {axis}] EEPROM 저장 실패");
+        }
+    }
+
+    public async Task MoveToPositionAsync(int axis, int targetPos, int velocity)
+    {
+        if (axis >= _activeAxisCount) 
+        {
+            AddLog($"❌ [Axis {axis}] 연결되지 않은 축입니다.");
+            return;
+        }
+        if (!AxesStatus[axis].IsOperationEnabled)
+        {
+            AddLog($"❌ [Axis {axis}] 서보가 켜져있지 않습니다 (Operation Enabled 필요)");
             return;
         }
 
         // 기존 이동 명령이 있다면 취소
-        _moveCts?.Cancel();
-        _moveCts = new CancellationTokenSource();
-        var token = _moveCts.Token;
+        _moveCts[axis]?.Cancel();
+        _moveCts[axis] = new CancellationTokenSource();
+        var token = _moveCts[axis]!.Token;
 
-        AddLog($"이동 시작: {Status.TargetPosition} -> {targetPos} (속도: {velocity})");
+        AddLog($"[Axis {axis}] 이동 시작: {AxesStatus[axis].TargetPosition} -> {targetPos} (속도: {velocity})");
         
         // 현재 지령 위치에서 시작 (튀는 현상 방지)
-        double currentProfilePos = Status.TargetPosition; 
-        double step = (double)velocity / 1000.0; // counts per ms (1ms 주기 가정)
-        if (step < 0.1) step = 0.1;
+        double currentProfilePos = AxesStatus[axis].TargetPosition; 
 
         try
         {
-            while (Math.Abs(currentProfilePos - targetPos) > step)
+            while (true)
             {
                 if (token.IsCancellationRequested) break;
 
-                if (currentProfilePos < targetPos) currentProfilePos += step;
+                // [수정] 실시간 오버라이드 적용
+                double effectiveVel = velocity * (SpeedOverride / 100.0);
+                double step = effectiveVel / 1000.0;
+                if (step < 0) step = 0;
+
+                double dist = targetPos - currentProfilePos;
+
+                // 도착 판정: 남은 거리가 step 이내이고, step이 0이 아니거나 이미 목표점일 때
+                if (Math.Abs(dist) <= step && step > 0)
+                {
+                    currentProfilePos = targetPos;
+                    AxesStatus[axis].TargetPosition = (int)currentProfilePos;
+                    break;
+                }
+                if (dist == 0) break;
+
+                if (dist > 0) currentProfilePos += step;
                 else currentProfilePos -= step;
 
-                Status.TargetPosition = (int)currentProfilePos;
+                AxesStatus[axis].TargetPosition = (int)currentProfilePos;
                 await Task.Delay(1, token);
             }
             
             if (!token.IsCancellationRequested)
             {
-                Status.TargetPosition = targetPos;
-                AddLog("✅ 이동 완료");
+                AxesStatus[axis].TargetPosition = targetPos;
+                AddLog($"✅ [Axis {axis}] 이동 완료");
             }
         }
         catch (OperationCanceledException) { /* 무시 */ }
     }
 
-    public void StopMotion()
+    public async Task JogMoveAsync(int axis, int velocity, bool positive)
     {
+        if (axis >= _activeAxisCount)
+        {
+            AddLog($"❌ [Axis {axis}] 연결되지 않은 축입니다.");
+            return;
+        }
+        if (!AxesStatus[axis].IsOperationEnabled)
+        {
+            AddLog($"❌ [Axis {axis}] 서보가 켜져있지 않습니다 (Operation Enabled 필요)");
+            return;
+        }
+
+        // 기존 이동 명령 취소
+        _moveCts[axis]?.Cancel();
+        _moveCts[axis] = new CancellationTokenSource();
+        var token = _moveCts[axis]!.Token;
+
+        AddLog($"[Axis {axis}] Jog {(positive ? "+" : "-")} 시작 (속도: {velocity})");
+
+        double currentProfilePos = AxesStatus[axis].TargetPosition;
+
+        try
+        {
+            while (!token.IsCancellationRequested)
+            {
+                // [수정] 실시간 오버라이드 적용
+                double effectiveVel = velocity * (SpeedOverride / 100.0);
+                double step = effectiveVel / 1000.0;
+
+                if (positive) currentProfilePos += step;
+                else currentProfilePos -= step;
+
+                AxesStatus[axis].TargetPosition = (int)currentProfilePos;
+                await Task.Delay(1, token);
+            }
+        }
+        catch (OperationCanceledException) { /* 정지됨 */ }
+    }
+
+    public void StopMotion(int axis)
+    {
+        if (axis >= _activeAxisCount) return;
         // 이동 루프 취소
-        _moveCts?.Cancel();
-        Status.TargetPosition = Status.CurrentPosition;
-        AddLog("🛑 즉시 정지 (Target = Current)");
+        _moveCts[axis]?.Cancel();
+        AxesStatus[axis].TargetPosition = AxesStatus[axis].CurrentPosition;
+        AddLog($"🛑 [Axis {axis}] 즉시 정지 (Target = Current)");
     }
 
     private void AddLog(string msg)
@@ -577,28 +756,29 @@ public class EtherCATService : IDisposable
 
     public void Dispose() => Disconnect();
 
-    private void UpdateStatusFlags(ushort sw)
+    private void UpdateStatusFlags(int axis, ushort sw)
     {
-        Status.IsReadyToSwitchOn = (sw & (1 << 0)) != 0;
-        Status.IsSwitchedOn = (sw & (1 << 1)) != 0;
-        Status.IsOperationEnabled = (sw & (1 << 2)) != 0;
-        Status.IsFault = (sw & (1 << 3)) != 0;
+        var st = AxesStatus[axis];
+        st.IsReadyToSwitchOn = (sw & (1 << 0)) != 0;
+        st.IsSwitchedOn = (sw & (1 << 1)) != 0;
+        st.IsOperationEnabled = (sw & (1 << 2)) != 0;
+        st.IsFault = (sw & (1 << 3)) != 0;
         
         // [추가] Fault 상태가 해제되면 ErrorCode도 초기화
-        if (!Status.IsFault) Status.ErrorCode = 0;
+        if (!st.IsFault) st.ErrorCode = 0;
 
-        Status.IsVoltageEnabled = (sw & (1 << 4)) != 0;
-        Status.IsQuickStop = (sw & (1 << 5)) != 0;
-        Status.IsSwitchOnDisabled = (sw & (1 << 6)) != 0;
-        Status.IsWarning = (sw & (1 << 7)) != 0;
-        Status.IsRemote = (sw & (1 << 9)) != 0;
-        Status.IsTargetReached = (sw & (1 << 10)) != 0;
-        Status.IsInternalLimitActive = (sw & (1 << 11)) != 0;
-        Status.IsOpModeSpecific = (sw & (1 << 12)) != 0;
-        Status.IsAbsPositionValid = (sw & (1 << 14)) != 0;
-        Status.IsProcedureBusy = (sw & (1 << 15)) != 0;
+        st.IsVoltageEnabled = (sw & (1 << 4)) != 0;
+        st.IsQuickStop = (sw & (1 << 5)) != 0;
+        st.IsSwitchOnDisabled = (sw & (1 << 6)) != 0;
+        st.IsWarning = (sw & (1 << 7)) != 0;
+        st.IsRemote = (sw & (1 << 9)) != 0;
+        st.IsTargetReached = (sw & (1 << 10)) != 0;
+        st.IsInternalLimitActive = (sw & (1 << 11)) != 0;
+        st.IsOpModeSpecific = (sw & (1 << 12)) != 0;
+        st.IsAbsPositionValid = (sw & (1 << 14)) != 0;
+        st.IsProcedureBusy = (sw & (1 << 15)) != 0;
 
-        Status.State = DecodeDriveState(sw);
+        st.State = DecodeDriveState(sw);
     }
 
     private DriveState DecodeDriveState(ushort sw)
@@ -616,12 +796,12 @@ public class EtherCATService : IDisposable
 
     private static bool Matches(ushort sw, ushort mask, ushort value) => (sw & mask) == value;
 
-    private async Task<bool> WaitForStateAsync(DriveState target, int timeoutMs)
+    private async Task<bool> WaitForStateAsync(int axis, DriveState target, int timeoutMs)
     {
         var start = DateTime.UtcNow;
         while ((DateTime.UtcNow - start).TotalMilliseconds < timeoutMs)
         {
-            var state = Status.State;
+            var state = AxesStatus[axis].State;
             if (state == target) return true;
             await Task.Delay(20);
         }
@@ -782,6 +962,23 @@ public class EtherCATService : IDisposable
         return BitConverter.ToUInt16(data, 0);
     }
 
+    private uint ReadU32(ushort slave, ushort index, byte subIndex)
+    {
+        byte[] data = new byte[4];
+        int size = 4;
+        int wkc;
+        lock (_soemLock)
+        {
+            wkc = SoemInterop.ec_SDOread(slave, index, subIndex, 0, ref size, data, 500000);
+        }
+        if (wkc <= 0)
+        {
+            AddLog($"SDO Read 실패: 0x{index:X4}:{subIndex} (u32) WKC={wkc}");
+            return 0;
+        }
+        return BitConverter.ToUInt32(data, 0);
+    }
+
     private bool SdoWriteWithRetry(ushort slave, ushort index, byte subIndex, byte CA, int size, byte[] data, string label)
     {
         const int retry = 5;
@@ -829,4 +1026,15 @@ public class EtherCATService : IDisposable
         AddLog($"⚠️ AL Status Read Failed (WKC={wkc})");
         return 0;
     }
+}
+
+public class ServoParameters
+{
+    public uint GearRatioNum { get; set; } = 1;
+    public uint GearRatioDen { get; set; } = 1;
+    public uint ProfileAccel { get; set; } = 10000;
+    public uint ProfileDecel { get; set; } = 10000;
+    // 기본값: 범위 제한 없음 (INT32 Min/Max)
+    public int SoftLimitMin { get; set; } = int.MinValue; 
+    public int SoftLimitMax { get; set; } = int.MaxValue;
 }

@@ -7,7 +7,12 @@
 @inject IJSRuntime JS
 
 <div class="container mt-4">
-    <h2 class="mb-4">L7NH EtherCAT Servo Control</h2>
+    <div class="d-flex justify-content-between align-items-center mb-4">
+        <h2>L7NH EtherCAT Servo Control</h2>
+        <NavLink href="settings" class="btn btn-outline-primary">
+            <i class="bi bi-gear-fill"></i> Settings
+        </NavLink>
+    </div>
 
     <!-- 1. 연결 설정 -->
     <div class="card mb-3">
@@ -26,53 +31,40 @@
         </div>
     </div>
 
-    <div class="row">
-        <!-- 2. 상태 모니터링 -->
-        <div class="col-md-6 mb-3">
-            <div class="card h-100">
-                <div class="card-header">Drive Status</div>
-                <div class="card-body">
-                    <ul class="list-group list-group-flush">
-                        <li class="list-group-item"><strong>State:</strong> @EtherCAT.Status.State</li>
-                        <li class="list-group-item">@EtherCAT.DriveStatusSummary</li>
-                        <li class="list-group-item"><strong>Position:</strong> @EtherCAT.Status.CurrentPosition</li>
-                    </ul>
-                    <div class="mt-3">
-                        <span class="badge bg-@(EtherCAT.Status.IsOperationEnabled ? "success" : "secondary") me-2">Operation Enabled</span>
-                        <span class="badge bg-@(EtherCAT.Status.IsFault ? "danger" : "success")">Fault</span>
-                    </div>
-                </div>
+    <!-- 2. 전체 제어 (Master Control) -->
+    <div class="card mb-3">
+        <div class="card-header">Master Control (All Axes)</div>
+        <div class="card-body">
+            <!-- Speed Override Slider -->
+            <div class="mb-3">
+                <label for="speedOverride" class="form-label fw-bold">Speed Override: @EtherCAT.SpeedOverride.ToString("F0")%</label>
+                <input type="range" class="form-range" id="speedOverride" min="0" max="100" @bind="EtherCAT.SpeedOverride" @bind:event="oninput">
             </div>
-        </div>
 
-        <!-- 3. 제어 패널 -->
-        <div class="col-md-6 mb-3">
-            <div class="card h-100">
-                <div class="card-header">Control Panel</div>
-                <div class="card-body">
-                    <!-- 기본 제어 버튼 -->
-                    <div class="d-grid gap-2 mb-3">
-                        <button class="btn btn-success" @onclick="ServoOn" disabled="@(!EtherCAT.IsConnected)">Servo ON</button>
-                        <button class="btn btn-warning" @onclick="ServoOff" disabled="@(!EtherCAT.IsConnected)">Servo OFF</button>
-                        <button class="btn btn-danger" @onclick="FaultReset" disabled="@(!EtherCAT.IsConnected)">Fault Reset</button>
-                        <button class="btn btn-info" @onclick="ReadStatus" disabled="@(!EtherCAT.IsConnected)">Read Status</button>
-                        <button class="btn btn-dark" @onclick="Homing" disabled="@(!EtherCAT.Status.IsOperationEnabled)">Homing (원점)</button>
-                    </div>
-                    <hr />
-                    <!-- 이동 제어 -->
-                    <div class="input-group mb-2">
-                        <span class="input-group-text">Pos</span>
-                        <input type="number" class="form-control" @bind="targetPos" />
-                        <span class="input-group-text">Vel</span>
-                        <input type="number" class="form-control" @bind="velocity" />
-                    </div>
-                    <div class="d-grid gap-2 d-md-block">
-                        <button class="btn btn-primary" @onclick="Move" disabled="@(!EtherCAT.Status.IsOperationEnabled)">Move</button>
-                        <button class="btn btn-secondary" @onclick="Stop" disabled="@(!EtherCAT.Status.IsOperationEnabled)">Stop</button>
-                    </div>
-                </div>
+            <div class="d-flex gap-2 mb-2">
+                <button class="btn btn-success" @onclick="AllServoOn" disabled="@(!EtherCAT.IsConnected)">All Servo ON</button>
+                <button class="btn btn-warning" @onclick="AllServoOff" disabled="@(!EtherCAT.IsConnected)">All Servo OFF</button>
+                <button class="btn btn-danger" @onclick="AllFaultReset" disabled="@(!EtherCAT.IsConnected)">All Fault Reset</button>
+                <button class="btn btn-secondary" @onclick="AllStop" disabled="@(!EtherCAT.IsConnected)">All Stop</button>
             </div>
+            <button class="btn btn-danger w-100 fw-bold py-2" @onclick="AllStop" disabled="@(!EtherCAT.IsConnected)">🚨 EMERGENCY QUICK STOP (ALL AXES) 🚨</button>
         </div>
+    </div>
+
+    <div class="row">
+        <!-- 3. 개별 축 제어 (3축) -->
+        @for (int i = 0; i < EtherCATService.AxisCount; i++)
+        {
+            var axisIndex = i;
+            var axisName = $"Axis {((char)('X' + i))}";
+            <div class="col-md-4 mb-3">
+                <ServoControlCard AxisIndex="@axisIndex" 
+                                  AxisName="@axisName" 
+                                  IsConnected="@EtherCAT.IsConnected" 
+                                  ActiveAxisCount="@EtherCAT.ActiveAxisCount"
+                                  RefreshTick="@uiTick" />
+            </div>
+        }
     </div>
 
     <!-- 4. 로그 -->
@@ -101,9 +93,8 @@
 @code {
     private List<NetworkAdapter> adapters = new();
     private string selectedAdapter = "";
-    private int targetPos = 100000;
-    private int velocity = 10000;
     private System.Threading.Timer? timer;
+    private int uiTick = 0; // [추가] UI 강제 갱신용 카운터
 
     protected override void OnInitialized()
     {
@@ -113,7 +104,12 @@
         // UI 갱신 타이머 (100ms 주기)
         timer = new System.Threading.Timer(_ => InvokeAsync(() => 
         {
-            JS.InvokeVoidAsync("updateChartData", EtherCAT.Status.CurrentPosition, EtherCAT.Status.TargetPosition);
+            uiTick++; // [추가] 틱 증가로 자식 컴포넌트 렌더링 유도
+            // 3축 위치 데이터 차트 전송
+            JS.InvokeVoidAsync("updateChartData", 
+                EtherCAT.AxesStatus[0].CurrentPosition, 
+                EtherCAT.AxesStatus[1].CurrentPosition, 
+                EtherCAT.AxesStatus[2].CurrentPosition);
             StateHasChanged();
         }), null, 0, 100);
     }
@@ -134,16 +130,11 @@
 
     private void Disconnect() => EtherCAT.Disconnect();
 
-    // 간소화된 제어 메서드 연결
-    private async Task ServoOn() => await EtherCAT.ServoOnAsync();
-    private async Task ServoOff() => await EtherCAT.ServoOffAsync();
-    private async Task FaultReset() => await EtherCAT.FaultResetAsync();
-    private async Task ReadStatus() => await EtherCAT.ReadStatusAsync();
-    private async Task Homing() => await EtherCAT.PerformHomingAsync();
-    
-    // 이동 명령
-    private async Task Move() => await EtherCAT.MoveToPositionAsync(targetPos, velocity);
-    private void Stop() => EtherCAT.StopMotion();
+    // 전체 제어 메서드
+    private async Task AllServoOn() => await Task.WhenAll(Enumerable.Range(0, 3).Select(i => EtherCAT.ServoOnAsync(i)));
+    private async Task AllServoOff() => await Task.WhenAll(Enumerable.Range(0, 3).Select(i => EtherCAT.ServoOffAsync(i)));
+    private async Task AllFaultReset() => await Task.WhenAll(Enumerable.Range(0, 3).Select(i => EtherCAT.FaultResetAsync(i)));
+    private void AllStop() { for(int i=0; i<3; i++) EtherCAT.StopMotion(i); }
 
     public void Dispose()
     {

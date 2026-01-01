@@ -1,0 +1,95 @@
+@using LS_Ethercat.Services
+@using LS_Ethercat.L7NHServo
+@inject EtherCATService EtherCAT
+
+<div class="card h-100">
+    <div class="card-header d-flex justify-content-between align-items-center">
+        <span>@AxisName</span>
+        @if (IsAxisActive)
+        {
+            <span class="badge bg-@(Status.IsOperationEnabled ? "success" : "secondary")">
+                @(Status.IsOperationEnabled ? "ON" : "OFF")
+            </span>
+        }
+        else if (EtherCAT.IsConnected)
+        {
+            <span class="badge bg-danger">OFFLINE</span>
+        }
+    </div>
+    <div class="card-body">
+        <!-- 상태 정보 -->
+        <ul class="list-group list-group-flush mb-3">
+            <li class="list-group-item"><strong>State:</strong> @Status.State</li>
+            <li class="list-group-item small">@EtherCAT.GetDriveStatusSummary(AxisIndex)</li>
+            <li class="list-group-item"><strong>Position:</strong> @Status.CurrentPosition</li>
+        </ul>
+
+        <!-- 제어 버튼 -->
+        <div class="d-grid gap-2 mb-3">
+            <div class="btn-group">
+                <button class="btn btn-success btn-sm" @onclick="() => EtherCAT.ServoOnAsync(AxisIndex)" disabled="@(!IsAxisActive)">ON</button>
+                <button class="btn btn-warning btn-sm" @onclick="() => EtherCAT.ServoOffAsync(AxisIndex)" disabled="@(!IsAxisActive)">OFF</button>
+                <button class="btn btn-danger btn-sm" @onclick="() => EtherCAT.FaultResetAsync(AxisIndex)" disabled="@(!IsAxisActive)">Reset</button>
+            </div>
+            <button class="btn btn-dark btn-sm" @onclick="() => EtherCAT.PerformHomingAsync(AxisIndex)" disabled="@(!IsAxisActive || !Status.IsOperationEnabled)">Homing</button>
+        </div>
+
+        <!-- 이동 제어 -->
+        <div class="input-group input-group-sm mb-2">
+            <span class="input-group-text">Pos</span>
+            <input type="number" class="form-control" @bind="targetPos" />
+            <div class="input-group-text">
+                <input class="form-check-input mt-0" type="checkbox" @bind="isRelative" id="@($"relCheck_{AxisIndex}")">
+                <label class="form-check-label ms-1" for="@($"relCheck_{AxisIndex}")">Rel</label>
+            </div>
+        </div>
+        <div class="input-group input-group-sm mb-2">
+            <span class="input-group-text">Vel</span>
+            <input type="number" class="form-control" @bind="velocity" />
+        </div>
+        <div class="d-grid gap-2 d-md-block mb-3">
+            <button class="btn btn-primary btn-sm" @onclick="Move" disabled="@(!IsAxisActive || !Status.IsOperationEnabled)">Move</button>
+            <button class="btn btn-secondary btn-sm" @onclick="Stop" disabled="@(!IsAxisActive || !Status.IsOperationEnabled)">Stop</button>
+        </div>
+
+        <!-- JOG 제어 -->
+        <div class="input-group input-group-sm mb-2">
+            <span class="input-group-text">Jog Vel</span>
+            <input type="number" class="form-control" @bind="jogVelocity" />
+        </div>
+        <div class="d-grid gap-2 d-md-block">
+            <button class="btn btn-info btn-sm" 
+                    @onmousedown="() => StartJog(false)" @onmouseup="Stop" @onmouseout="Stop"
+                    disabled="@(!IsAxisActive || !Status.IsOperationEnabled)">JOG -</button>
+            <button class="btn btn-info btn-sm" 
+                    @onmousedown="() => StartJog(true)" @onmouseup="Stop" @onmouseout="Stop"
+                    disabled="@(!IsAxisActive || !Status.IsOperationEnabled)">JOG +</button>
+        </div>
+    </div>
+</div>
+
+@code {
+    [Parameter] public int AxisIndex { get; set; }
+    [Parameter] public string AxisName { get; set; } = "Axis";
+    // [추가] 부모로부터 상태를 전달받아 렌더링을 트리거합니다.
+    [Parameter] public bool IsConnected { get; set; }
+    [Parameter] public int ActiveAxisCount { get; set; }
+    [Parameter] public int RefreshTick { get; set; } // 실시간 데이터 갱신용
+
+    private ServoStatus Status => EtherCAT.AxesStatus[AxisIndex];
+    private int targetPos = 100000;
+    private int velocity = 10000; // 고정 속도 또는 파라미터화 가능
+    private int jogVelocity = 5000; // JOG 속도
+    private bool isRelative = false; // 상대 이동 여부
+    
+    // [수정] 파라미터 기반으로 활성 상태 판단
+    private bool IsAxisActive => IsConnected && AxisIndex < ActiveAxisCount;
+
+    private async Task Move()
+    {
+        int finalTarget = isRelative ? Status.CurrentPosition + targetPos : targetPos;
+        await EtherCAT.MoveToPositionAsync(AxisIndex, finalTarget, velocity);
+    }
+    private void Stop() => EtherCAT.StopMotion(AxisIndex);
+    private async Task StartJog(bool positive) => await EtherCAT.JogMoveAsync(AxisIndex, jogVelocity, positive);
+}

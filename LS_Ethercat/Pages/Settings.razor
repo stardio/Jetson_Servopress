@@ -1,0 +1,117 @@
+@page "/settings"
+@using LS_Ethercat.Services
+@inject EtherCATService EtherCAT
+
+<div class="container mt-4">
+    <div class="d-flex justify-content-between align-items-center mb-4">
+        <h2>Drive Parameters Settings</h2>
+        <a href="/" class="btn btn-outline-secondary">Back to Control</a>
+    </div>
+    
+    @if (!EtherCAT.IsConnected)
+    {
+        <div class="alert alert-warning mb-4">
+            <i class="bi bi-exclamation-triangle-fill"></i> <strong>연결되지 않음:</strong> 설정을 적용하거나 읽으려면 메인 화면에서 드라이브에 연결해야 합니다.
+        </div>
+    }
+
+    <div class="card shadow-sm">
+        <div class="card-header bg-primary text-white">
+            <i class="bi bi-sliders"></i> Parameter Configuration (SDO)
+        </div>
+        <div class="card-body p-0">
+            <div class="table-responsive">
+                <table class="table table-bordered table-striped align-middle mb-0 text-center">
+                    <thead class="table-dark">
+                        <tr>
+                            <th style="width: 25%;">Parameter</th>
+                            @for(int i=0; i<EtherCATService.AxisCount; i++)
+                            {
+                                <th>Axis @((char)('X' + i))</th>
+                            }
+                        </tr>
+                    </thead>
+                    <tbody>
+                        <tr>
+                            <td class="text-start"><strong>Gear Ratio (Num)</strong><br/><small class="text-muted">0x6091:01 (Motor Rev)</small></td>
+                            @for(int i=0; i<EtherCATService.AxisCount; i++)
+                            {
+                                var axis = i;
+                                <td><input type="number" class="form-control text-center" @bind="EtherCAT.AxesParameters[axis].GearRatioNum" /></td>
+                            }
+                        </tr>
+                        <tr>
+                            <td class="text-start"><strong>Gear Ratio (Den)</strong><br/><small class="text-muted">0x6091:02 (Shaft Rev)</small></td>
+                            @for(int i=0; i<EtherCATService.AxisCount; i++)
+                            {
+                                var axis = i;
+                                <td><input type="number" class="form-control text-center" @bind="EtherCAT.AxesParameters[axis].GearRatioDen" /></td>
+                            }
+                        </tr>
+                        <tr>
+                            <td class="text-start"><strong>Profile Accel</strong><br/><small class="text-muted">0x6083 (uu/s²)</small></td>
+                            @for(int i=0; i<EtherCATService.AxisCount; i++)
+                            {
+                                var axis = i;
+                                <td><input type="number" class="form-control text-center" @bind="EtherCAT.AxesParameters[axis].ProfileAccel" /></td>
+                            }
+                        </tr>
+                        <tr>
+                            <td class="text-start"><strong>Profile Decel</strong><br/><small class="text-muted">0x6084 (uu/s²)</small></td>
+                            @for(int i=0; i<EtherCATService.AxisCount; i++)
+                            {
+                                var axis = i;
+                                <td><input type="number" class="form-control text-center" @bind="EtherCAT.AxesParameters[axis].ProfileDecel" /></td>
+                            }
+                        </tr>
+                        <tr>
+                            <td class="text-start"><strong>Soft Limit Min (-)</strong><br/><small class="text-muted">0x607D:01 (Position)</small></td>
+                            @for(int i=0; i<EtherCATService.AxisCount; i++)
+                            {
+                                var axis = i;
+                                <td><input type="number" class="form-control text-center" @bind="EtherCAT.AxesParameters[axis].SoftLimitMin" /></td>
+                            }
+                        </tr>
+                        <tr>
+                            <td class="text-start"><strong>Soft Limit Max (+)</strong><br/><small class="text-muted">0x607D:02 (Position)</small></td>
+                            @for(int i=0; i<EtherCATService.AxisCount; i++)
+                            {
+                                var axis = i;
+                                <td><input type="number" class="form-control text-center" @bind="EtherCAT.AxesParameters[axis].SoftLimitMax" /></td>
+                            }
+                        </tr>
+                        <tr>
+                            <td class="text-start text-danger"><strong>Store to EEPROM</strong><br/><small class="text-muted">0x1010:01 (Save All)</small></td>
+                            @for(int i=0; i<EtherCATService.AxisCount; i++)
+                            {
+                                var axis = i;
+                                <td>
+                                    <button class="btn btn-danger w-100 btn-sm" @onclick="() => EtherCAT.SaveParametersToEepromAsync(axis)" disabled="@(!EtherCAT.IsConnected)">
+                                        <i class="bi bi-save"></i> Save
+                                    </button>
+                                </td>
+                            }
+                        </tr>
+                        <tr class="table-light">
+                            <td class="text-start fw-bold">Action</td>
+                            @for(int i=0; i<EtherCATService.AxisCount; i++)
+                            {
+                                var axis = i;
+                                <td>
+                                    <div class="d-grid gap-2">
+                                        <button class="btn btn-outline-primary btn-sm" @onclick="() => EtherCAT.ReadParametersAsync(axis)" disabled="@(!EtherCAT.IsConnected)">
+                                            Read
+                                        </button>
+                                        <button class="btn btn-primary btn-sm" @onclick="() => EtherCAT.ApplyParametersAsync(axis)" disabled="@(!EtherCAT.IsConnected)">
+                                            Apply
+                                        </button>
+                                    </div>
+                                </td>
+                            }
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+</div>

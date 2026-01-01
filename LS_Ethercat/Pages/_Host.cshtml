@@ -40,17 +40,23 @@
                 data: {
                     labels: Array(50).fill(''), // X축 라벨 (공백)
                     datasets: [{
-                        label: 'Actual Pos',
+                        label: 'Axis X',
                         data: Array(50).fill(0),
-                        borderColor: 'rgb(75, 192, 192)',
+                        borderColor: 'rgb(255, 99, 132)', // Red
                         tension: 0.1,
                         pointRadius: 0
                     },
                     {
-                        label: 'Target Pos',
+                        label: 'Axis Y',
                         data: Array(50).fill(0),
-                        borderColor: 'rgb(255, 99, 132)',
-                        borderDash: [5, 5],
+                        borderColor: 'rgb(54, 162, 235)', // Blue
+                        tension: 0.1,
+                        pointRadius: 0
+                    },
+                    {
+                        label: 'Axis Z',
+                        data: Array(50).fill(0),
+                        borderColor: 'rgb(75, 192, 192)', // Green
                         tension: 0.1,
                         pointRadius: 0
                     }]
@@ -64,14 +70,16 @@
             });
         };
 
-        window.updateChartData = (actual, target) => {
+        window.updateChartData = (posX, posY, posZ) => {
             if (!posChart) return;
             
             const data = posChart.data;
-            data.datasets[0].data.push(actual);
-            data.datasets[1].data.push(target);
+            data.datasets[0].data.push(posX);
+            data.datasets[1].data.push(posY);
+            data.datasets[2].data.push(posZ);
             data.datasets[0].data.shift();
             data.datasets[1].data.shift();
+            data.datasets[2].data.shift();
             posChart.update();
         };
     </script>
