@@ -1,0 +1,26 @@
+[
+  {
+    "StepNo": 1,
+    "TargetX": 1111,
+    "TargetY": 10000,
+    "TargetZ": 5000,
+    "Velocity": 20000,
+    "DwellTimeMs": 500
+  },
+  {
+    "StepNo": 2,
+    "TargetX": 2222,
+    "TargetY": 50000,
+    "TargetZ": 10000,
+    "Velocity": 50000,
+    "DwellTimeMs": 1000
+  },
+  {
+    "StepNo": 3,
+    "TargetX": 0,
+    "TargetY": 0,
+    "TargetZ": 0,
+    "Velocity": 30000,
+    "DwellTimeMs": 0
+  }
+]

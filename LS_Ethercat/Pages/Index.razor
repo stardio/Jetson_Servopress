@@ -8,10 +8,21 @@
 
 <div class="container mt-4">
     <div class="d-flex justify-content-between align-items-center mb-4">
-        <h2>L7NH EtherCAT Servo Control</h2>
-        <NavLink href="settings" class="btn btn-outline-primary">
-            <i class="bi bi-gear-fill"></i> Settings
-        </NavLink>
+        <div class="d-flex align-items-baseline">
+            <h2 class="mb-0">L7NH EtherCAT Servo Control</h2>
+            <span class="ms-3 text-muted">BS-Automation</span>
+        </div>
+        <div>
+            <NavLink href="settings" class="btn btn-outline-primary">
+                <i class="bi bi-gear-fill"></i> Settings
+            </NavLink>
+            <NavLink href="auto" class="btn btn-outline-success ms-2">
+                <i class="bi bi-robot"></i> Auto Mode
+            </NavLink>
+            <NavLink href="monitor" class="btn btn-outline-info ms-2">
+                <i class="bi bi-graph-up"></i> Monitoring
+            </NavLink>
+        </div>
     </div>
 
     <!-- 1. 연결 설정 -->
@@ -35,12 +46,6 @@
     <div class="card mb-3">
         <div class="card-header">Master Control (All Axes)</div>
         <div class="card-body">
-            <!-- Speed Override Slider -->
-            <div class="mb-3">
-                <label for="speedOverride" class="form-label fw-bold">Speed Override: @EtherCAT.SpeedOverride.ToString("F0")%</label>
-                <input type="range" class="form-range" id="speedOverride" min="0" max="100" @bind="EtherCAT.SpeedOverride" @bind:event="oninput">
-            </div>
-
             <div class="d-flex gap-2 mb-2">
                 <button class="btn btn-success" @onclick="AllServoOn" disabled="@(!EtherCAT.IsConnected)">All Servo ON</button>
                 <button class="btn btn-warning" @onclick="AllServoOff" disabled="@(!EtherCAT.IsConnected)">All Servo OFF</button>
@@ -68,17 +73,6 @@
     </div>
 
     <!-- 4. 로그 -->
-    <!-- 4. 실시간 위치 그래프 -->
-    <div class="card mb-3">
-        <div class="card-header">Real-time Position Graph</div>
-        <div class="card-body">
-            <div style="height: 300px;">
-                <canvas id="positionChart"></canvas>
-            </div>
-        </div>
-    </div>
-
-    <!-- 5. 로그 -->
     <div class="card">
         <div class="card-header">System Logs</div>
         <div class="card-body bg-light" style="height: 200px; overflow-y: auto;">
@@ -105,11 +99,6 @@
         timer = new System.Threading.Timer(_ => InvokeAsync(() => 
         {
             uiTick++; // [추가] 틱 증가로 자식 컴포넌트 렌더링 유도
-            // 3축 위치 데이터 차트 전송
-            JS.InvokeVoidAsync("updateChartData", 
-                EtherCAT.AxesStatus[0].CurrentPosition, 
-                EtherCAT.AxesStatus[1].CurrentPosition, 
-                EtherCAT.AxesStatus[2].CurrentPosition);
             StateHasChanged();
         }), null, 0, 100);
     }
@@ -118,14 +107,6 @@
     {
         if (!string.IsNullOrEmpty(selectedAdapter))
             await EtherCAT.ConnectAsync(selectedAdapter);
-    }
-
-    protected override async Task OnAfterRenderAsync(bool firstRender)
-    {
-        if (firstRender)
-        {
-            await JS.InvokeVoidAsync("initChart");
-        }
     }
 
     private void Disconnect() => EtherCAT.Disconnect();

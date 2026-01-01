@@ -1,0 +1,372 @@
+@page "/auto"
+@using LS_Ethercat.Services
+@inject EtherCATService EtherCAT
+@inject IJSRuntime JS
+@using System.IO
+@using System.Text.Json
+
+<div class="container mt-4">
+    <div class="d-flex justify-content-between align-items-center mb-4">
+        <div class="d-flex align-items-baseline">
+            <h2 class="mb-0">Auto Operation Mode</h2>
+            <span class="ms-3 text-muted">BS-Automation</span>
+        </div>
+        <a href="/" class="btn btn-outline-secondary">Back to Control</a>
+    </div>
+
+    <!-- Current Position Display (Large) -->
+    <div class="row mb-4">
+        @for (int i = 0; i < EtherCATService.AxisCount; i++)
+        {
+            var axisIndex = i;
+            <div class="col-md-4">
+                <div class="card text-center shadow-sm">
+                    <div class="card-header bg-light fw-bold">
+                        Axis @((char)('X' + i)) Position
+                    </div>
+                    <div class="card-body">
+                        <h1 class="display-4 fw-bold text-primary mb-0">
+                            @EtherCAT.AxesStatus[axisIndex].CurrentPosition
+                        </h1>
+                    </div>
+                </div>
+            </div>
+        }
+    </div>
+
+    <!-- Controls -->
+    <div class="card mb-3">
+        <div class="card-header">Sequence Control</div>
+        <div class="card-body">
+            <!-- Speed Override Slider -->
+            <div class="mb-3">
+                <label for="speedOverride" class="form-label fw-bold">Speed Override: @EtherCAT.SpeedOverride.ToString("F0")%</label>
+                <input type="range" class="form-range" id="speedOverride" min="0" max="100" @bind="EtherCAT.SpeedOverride" @bind:event="oninput">
+            </div>
+
+            <!-- Loop Count -->
+            <div class="mb-3 d-flex align-items-center">
+                <label class="form-label fw-bold me-2 mb-0">Loop Count:</label>
+                <input type="number" class="form-control me-2" @bind="loopCount" min="0" style="width: 100px;" />
+                <span class="text-muted small">(0 = Infinite)</span>
+            </div>
+
+            @if (EtherCAT.CurrentSequenceStep != -1)
+            {
+                <div class="alert alert-info py-2 mb-3">
+                    <div class="d-flex justify-content-between align-items-center">
+                        <div><strong>Loop:</strong> @EtherCAT.CurrentLoopCount / @(EtherCAT.TotalLoopCount == 0 ? "∞" : EtherCAT.TotalLoopCount)</div>
+                        <div><strong>Step:</strong> @EtherCAT.CurrentSequenceStep / @steps.Count</div>
+                    </div>
+                    @if (EtherCAT.TotalLoopCount > 0)
+                    {
+                        <div class="progress mt-2" style="height: 10px;">
+                            <div class="progress-bar progress-bar-striped progress-bar-animated" role="progressbar" style="width: @((double)EtherCAT.CurrentLoopCount / EtherCAT.TotalLoopCount * 100)%"></div>
+                        </div>
+                    }
+                </div>
+            }
+
+            <div class="btn-group">
+                <button class="btn btn-success" @onclick="StartCycle" disabled="@(!EtherCAT.IsConnected || EtherCAT.CurrentSequenceStep != -1)">
+                    <i class="bi bi-play-fill"></i> Cycle Start
+                </button>
+                <button class="btn btn-warning" @onclick="PauseCycle" disabled="@(EtherCAT.CurrentSequenceStep == -1)">
+                    <i class="bi bi-pause-fill"></i> Pause
+                </button>
+                <button class="btn btn-info" @onclick="ResumeCycle" disabled="@(EtherCAT.CurrentSequenceStep == -1)">
+                    <i class="bi bi-play"></i> Resume
+                </button>
+                <button class="btn btn-danger" @onclick="StopCycle" disabled="@(EtherCAT.CurrentSequenceStep == -1)">
+                    <i class="bi bi-stop-fill"></i> Cycle Stop
+                </button>
+            </div>
+            <button class="btn btn-secondary ms-2" @onclick="SingleStep" disabled="@(!EtherCAT.IsConnected || EtherCAT.CurrentSequenceStep != -1)">
+                <i class="bi bi-skip-forward-fill"></i> Single Step
+            </button>
+        </div>
+    </div>
+
+    <!-- Manual Teaching Control (Jog & Zero Set) -->
+    <div class="card mb-3">
+        <div class="card-header">Manual Teaching Control</div>
+        <div class="card-body">
+            <div class="row align-items-center mb-3">
+                <div class="col-auto">
+                    <label class="fw-bold">Jog Velocity:</label>
+                </div>
+                <div class="col-auto">
+                    <input type="number" class="form-control form-control-sm" @bind="jogVelocity" style="width: 100px;" />
+                </div>
+            </div>
+            <div class="row">
+                @for (int i = 0; i < EtherCATService.AxisCount; i++)
+                {
+                    var axis = i;
+                    <div class="col-md-4">
+                        <div class="border rounded p-2 text-center mb-2">
+                            <div class="fw-bold mb-2">Axis @((char)('X' + i))</div>
+                            <div class="btn-group btn-group-sm w-100">
+                                <button class="btn btn-warning" @onclick="() => ZeroSet(axis)" disabled="@(!EtherCAT.IsConnected)">Zero Set</button>
+                                <button class="btn btn-secondary" @onmousedown="() => StartJog(axis, false)" @onmouseup="() => StopJog(axis)" @onmouseout="() => StopJog(axis)" disabled="@(!EtherCAT.IsConnected)">JOG -</button>
+                                <button class="btn btn-secondary" @onmousedown="() => StartJog(axis, true)" @onmouseup="() => StopJog(axis)" @onmouseout="() => StopJog(axis)" disabled="@(!EtherCAT.IsConnected)">JOG +</button>
+                            </div>
+                        </div>
+                    </div>
+                }
+            </div>
+        </div>
+    </div>
+
+    <!-- Step Editor -->
+    <div class="card">
+        <div class="card-header d-flex justify-content-between align-items-center">
+            <span>Step Editor</span>
+            <div>
+                <button class="btn btn-sm btn-success me-2" @onclick="AddCurrentPositionStep" disabled="@(!EtherCAT.IsConnected || EtherCAT.CurrentSequenceStep != -1)">
+                    <i class="bi bi-plus-circle"></i> Teach Current
+                </button>
+                <button class="btn btn-sm btn-outline-secondary" @onclick="SaveSteps" title="Save to File"><i class="bi bi-save"></i> Save</button>
+                <button class="btn btn-sm btn-outline-secondary" @onclick="LoadSteps" title="Load from File"><i class="bi bi-folder2-open"></i> Load</button>
+                <button class="btn btn-sm btn-outline-primary" @onclick="AddStep">+ Add Step</button>
+                <button class="btn btn-sm btn-outline-danger" @onclick="ClearSteps">Clear</button>
+            </div>
+        </div>
+        <div class="card-body p-0">
+            <div class="table-responsive">
+                <table class="table table-bordered table-hover align-middle mb-0 text-center">
+                    <thead class="table-light">
+                        <tr>
+                            <th style="width: 60px;">No</th>
+                            <th>Target X</th>
+                            <th>Target Y</th>
+                            <th>Target Z</th>
+                            <th>Velocity</th>
+                            <th>Dwell (ms)</th>
+                            <th style="width: 80px;">DO Pre</th>
+                            <th style="width: 80px;">DO Post</th>
+                            <th style="width: 50px;">Wait</th>
+                            <th style="width: 70px;">Bit No</th>
+                            <th style="width: 70px;">State</th>
+                            <th style="width: 140px;">Actions</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        @foreach (var step in steps)
+                        {
+                            <tr class="@(EtherCAT.CurrentSequenceStep == step.StepNo ? "table-warning fw-bold border-warning" : "")">
+                                <td>@step.StepNo</td>
+                                <td><input type="number" class="form-control form-control-sm text-center" @bind="step.TargetX" /></td>
+                                <td><input type="number" class="form-control form-control-sm text-center" @bind="step.TargetY" /></td>
+                                <td><input type="number" class="form-control form-control-sm text-center" @bind="step.TargetZ" /></td>
+                                <td><input type="number" class="form-control form-control-sm text-center" @bind="step.Velocity" /></td>
+                                <td><input type="number" class="form-control form-control-sm text-center" @bind="step.DwellTimeMs" /></td>
+                                <td><input type="number" class="form-control form-control-sm text-center" @bind="step.DoBefore" title="DO Value Before Move" /></td>
+                                <td><input type="number" class="form-control form-control-sm text-center" @bind="step.DoAfter" title="DO Value After Move" /></td>
+                                <td><input type="checkbox" class="form-check-input" @bind="step.UseDiWait" title="Enable DI Wait" /></td>
+                                <td><input type="number" class="form-control form-control-sm text-center" @bind="step.DiWaitBit" disabled="@(!step.UseDiWait)" title="Bit Number (0-31)" /></td>
+                                <td><input type="number" class="form-control form-control-sm text-center" @bind="step.DiWaitState" min="0" max="1" disabled="@(!step.UseDiWait)" title="State (0 or 1)" /></td>
+                                <td>
+                                    <div class="btn-group btn-group-sm">
+                                        <button class="btn btn-outline-secondary" @onclick="() => CapturePosition(step)" title="Capture Current Pos" disabled="@(EtherCAT.CurrentSequenceStep != -1)">
+                                            <i class="bi bi-crosshair"></i>
+                                        </button>
+                                        <button class="btn btn-outline-success" @onclick="() => GoToStep(step)" title="Go to Position" disabled="@(!EtherCAT.IsConnected || EtherCAT.CurrentSequenceStep != -1)">
+                                            <i class="bi bi-arrow-right-circle"></i>
+                                        </button>
+                                        <button class="btn btn-outline-danger" @onclick="() => RemoveStep(step)" title="Delete" disabled="@(EtherCAT.CurrentSequenceStep != -1)">
+                                            <i class="bi bi-trash"></i>
+                                        </button>
+                                    </div>
+                                </td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+</div>
+
+@if (showSaveModal)
+{
+    <div class="modal fade show" style="display: block; background-color: rgba(0,0,0,0.5);" tabindex="-1">
+        <div class="modal-dialog">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h5 class="modal-title">Save Steps to File</h5>
+                    <button type="button" class="btn-close" @onclick="CloseSaveModal"></button>
+                </div>
+                <div class="modal-body">
+                    <label class="form-label">File Name</label>
+                    <input type="text" class="form-control" @bind="saveFileName" />
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-secondary" @onclick="CloseSaveModal">Cancel</button>
+                    <button type="button" class="btn btn-primary" @onclick="ConfirmSave">Save</button>
+                </div>
+            </div>
+        </div>
+    </div>
+}
+
+@if (showLoadModal)
+{
+    <div class="modal fade show" style="display: block; background-color: rgba(0,0,0,0.5);" tabindex="-1">
+        <div class="modal-dialog">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h5 class="modal-title">Load Steps from File</h5>
+                    <button type="button" class="btn-close" @onclick="CloseLoadModal"></button>
+                </div>
+                <div class="modal-body">
+                    <label class="form-label">File Name</label>
+                    <input type="text" class="form-control mb-2" @bind="loadFileName" />
+                    
+                    <h6>Saved Files:</h6>
+                    <div class="list-group" style="max-height: 200px; overflow-y: auto;">
+                        @foreach (var file in savedFiles)
+                        {
+                            <button type="button" class="list-group-item list-group-item-action @(loadFileName == file ? "active" : "")" @onclick="() => loadFileName = file">
+                                @file
+                            </button>
+                        }
+                        @if (savedFiles.Count == 0) { <div class="text-muted small p-2">No JSON files found.</div> }
+                    </div>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-secondary" @onclick="CloseLoadModal">Cancel</button>
+                    <button type="button" class="btn btn-primary" @onclick="ConfirmLoad">Load</button>
+                </div>
+            </div>
+        </div>
+    </div>
+}
+
+@code {
+    private List<MotionStep> steps = new();
+    private System.Threading.Timer? timer;
+    private int nextStepIndex = 0;
+    private int jogVelocity = 5000;
+    private bool showSaveModal = false;
+    private string saveFileName = "motion_steps.json";
+    private bool showLoadModal = false;
+    private string loadFileName = "motion_steps.json";
+    private int loopCount = 1;
+    private List<string> savedFiles = new();
+
+    protected override void OnInitialized()
+    {
+        if (steps.Count == 0)
+        {
+            steps.Add(new MotionStep { StepNo = 1, TargetX = 10000, TargetY = 10000, TargetZ = 5000, Velocity = 20000, DwellTimeMs = 500 });
+            steps.Add(new MotionStep { StepNo = 2, TargetX = 50000, TargetY = 50000, TargetZ = 10000, Velocity = 50000, DwellTimeMs = 1000 });
+            steps.Add(new MotionStep { StepNo = 3, TargetX = 0, TargetY = 0, TargetZ = 0, Velocity = 30000, DwellTimeMs = 0 });
+        }
+        // UI 갱신 (100ms 주기)
+        timer = new System.Threading.Timer(_ => InvokeAsync(() => 
+        {
+            StateHasChanged();
+        }), null, 0, 100);
+    }
+
+    private async Task StartCycle() => await EtherCAT.StartSequenceAsync(steps, loopCount);
+    private void StopCycle() => EtherCAT.StopSequence();
+    private void PauseCycle() => EtherCAT.PauseSequence();
+    private void ResumeCycle() => EtherCAT.ResumeSequence();
+
+    private async Task SingleStep()
+    {
+        if (steps.Count == 0) return;
+        if (nextStepIndex >= steps.Count) nextStepIndex = 0;
+        await EtherCAT.ExecuteStepAsync(steps[nextStepIndex]);
+        nextStepIndex++;
+    }
+
+    private void AddStep() {
+        int nextNo = steps.Any() ? steps.Max(s => s.StepNo) + 1 : 1;
+        steps.Add(new MotionStep { StepNo = nextNo, Velocity = 10000 });
+    }
+
+    private void AddCurrentPositionStep()
+    {
+        int nextNo = steps.Any() ? steps.Max(s => s.StepNo) + 1 : 1;
+        var newStep = new MotionStep { StepNo = nextNo, Velocity = 10000 };
+        CapturePosition(newStep);
+        steps.Add(newStep);
+    }
+
+    private void CapturePosition(MotionStep step)
+    {
+        if (EtherCATService.AxisCount > 0) step.TargetX = EtherCAT.AxesStatus[0].CurrentPosition;
+        if (EtherCATService.AxisCount > 1) step.TargetY = EtherCAT.AxesStatus[1].CurrentPosition;
+        if (EtherCATService.AxisCount > 2) step.TargetZ = EtherCAT.AxesStatus[2].CurrentPosition;
+    }
+
+    private async Task GoToStep(MotionStep step) => await EtherCAT.ExecuteStepAsync(step);
+
+    private void RemoveStep(MotionStep step) { steps.Remove(step); for(int i=0; i<steps.Count; i++) steps[i].StepNo = i + 1; }
+    private void ClearSteps() => steps.Clear();
+
+    private async Task ZeroSet(int axis) => await EtherCAT.PerformHomingAsync(axis);
+    private async Task StartJog(int axis, bool positive) => await EtherCAT.JogMoveAsync(axis, jogVelocity, positive);
+    private void StopJog(int axis) => EtherCAT.StopMotion(axis);
+
+    private void SaveSteps()
+    {
+        showSaveModal = true;
+    }
+
+    private void CloseSaveModal() => showSaveModal = false;
+
+    private async Task ConfirmSave()
+    {
+        if (string.IsNullOrWhiteSpace(saveFileName)) return;
+
+        if (!saveFileName.EndsWith(".json", StringComparison.OrdinalIgnoreCase)) saveFileName += ".json";
+
+        var json = JsonSerializer.Serialize(steps, new JsonSerializerOptions { WriteIndented = true });
+        await File.WriteAllTextAsync(saveFileName, json);
+        await JS.InvokeVoidAsync("alert", $"Steps saved to {saveFileName}");
+        showSaveModal = false;
+    }
+
+    private void LoadSteps()
+    {
+        savedFiles.Clear();
+        try
+        {
+            var files = Directory.GetFiles(Directory.GetCurrentDirectory(), "*.json");
+            foreach (var f in files) savedFiles.Add(Path.GetFileName(f));
+        }
+        catch { }
+        showLoadModal = true;
+    }
+
+    private void CloseLoadModal() => showLoadModal = false;
+
+    private async Task ConfirmLoad()
+    {
+        if (string.IsNullOrWhiteSpace(loadFileName)) return;
+
+        if (!loadFileName.EndsWith(".json", StringComparison.OrdinalIgnoreCase)) loadFileName += ".json";
+
+        if (File.Exists(loadFileName))
+        {
+            var json = await File.ReadAllTextAsync(loadFileName);
+            var loaded = JsonSerializer.Deserialize<List<MotionStep>>(json);
+            if (loaded != null)
+            {
+                steps = loaded;
+                await JS.InvokeVoidAsync("alert", $"Steps loaded successfully from {loadFileName}");
+            }
+        }
+        else
+        {
+            await JS.InvokeVoidAsync("alert", "File not found.");
+        }
+        showLoadModal = false;
+    }
+
+    public void Dispose() => timer?.Dispose();
+}

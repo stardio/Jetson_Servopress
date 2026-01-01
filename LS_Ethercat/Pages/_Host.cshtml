@@ -25,63 +25,65 @@
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
     <script>
         let posChart = null;
+        let velChart = null;
+        let torChart = null;
 
-        window.initChart = () => {
-            const ctx = document.getElementById('positionChart');
-            if (!ctx) return;
-
-            // 기존 차트가 있으면 파괴 (페이지 이동 후 복귀 시 중복 방지)
-            if (posChart) {
-                posChart.destroy();
+        window.initMonitorCharts = () => {
+            if (typeof Chart === 'undefined') {
+                console.warn("Chart.js is not loaded. Charts will not be displayed.");
+                return;
             }
 
-            posChart = new Chart(ctx, {
+            posChart = createChart('positionChart', 'Position');
+            velChart = createChart('velocityChart', 'Velocity');
+            torChart = createChart('torqueChart', 'Torque');
+        };
+
+        function createChart(canvasId, label) {
+            const ctx = document.getElementById(canvasId);
+            if (!ctx) return null;
+            
+            // 기존 차트 인스턴스 정리 (전역 변수 활용이 어려우므로 Chart.getChart 사용 가능하지만 여기선 단순화)
+            const existing = Chart.getChart(ctx);
+            if (existing) existing.destroy();
+
+            return new Chart(ctx, {
                 type: 'line',
                 data: {
-                    labels: Array(50).fill(''), // X축 라벨 (공백)
-                    datasets: [{
-                        label: 'Axis X',
-                        data: Array(50).fill(0),
-                        borderColor: 'rgb(255, 99, 132)', // Red
-                        tension: 0.1,
-                        pointRadius: 0
-                    },
-                    {
-                        label: 'Axis Y',
-                        data: Array(50).fill(0),
-                        borderColor: 'rgb(54, 162, 235)', // Blue
-                        tension: 0.1,
-                        pointRadius: 0
-                    },
-                    {
-                        label: 'Axis Z',
-                        data: Array(50).fill(0),
-                        borderColor: 'rgb(75, 192, 192)', // Green
-                        tension: 0.1,
-                        pointRadius: 0
-                    }]
+                    labels: Array(50).fill(''),
+                    datasets: [
+                        { label: 'Axis X', data: Array(50).fill(0), borderColor: 'rgb(255, 99, 132)', tension: 0.1, pointRadius: 0 },
+                        { label: 'Axis Y', data: Array(50).fill(0), borderColor: 'rgb(54, 162, 235)', tension: 0.1, pointRadius: 0 },
+                        { label: 'Axis Z', data: Array(50).fill(0), borderColor: 'rgb(75, 192, 192)', tension: 0.1, pointRadius: 0 }
+                    ]
                 },
                 options: {
                     animation: false,
                     responsive: true,
                     maintainAspectRatio: false,
-                    scales: { y: { beginAtZero: false } }
+                    scales: { y: { beginAtZero: false } },
+                    plugins: { title: { display: true, text: label } }
                 }
             });
+        }
+
+        window.updateMonitorData = (pX, pY, pZ, vX, vY, vZ, tX, tY, tZ) => {
+            updateSingleChart(posChart, pX, pY, pZ);
+            updateSingleChart(velChart, vX, vY, vZ);
+            updateSingleChart(torChart, tX, tY, tZ);
         };
 
-        window.updateChartData = (posX, posY, posZ) => {
-            if (!posChart) return;
-            
-            const data = posChart.data;
-            data.datasets[0].data.push(posX);
-            data.datasets[1].data.push(posY);
-            data.datasets[2].data.push(posZ);
-            data.datasets[0].data.shift();
-            data.datasets[1].data.shift();
-            data.datasets[2].data.shift();
-            posChart.update();
-        };
+        function updateSingleChart(chart, x, y, z) {
+            if (!chart) return;
+            const d = chart.data;
+            d.datasets[0].data.push(x);
+            d.datasets[1].data.push(y);
+            d.datasets[2].data.push(z);
+            d.datasets[0].data.shift();
+            d.datasets[1].data.shift();
+            d.datasets[2].data.shift();
+            chart.update();
+        }
     </script>
 </body>
 </html>

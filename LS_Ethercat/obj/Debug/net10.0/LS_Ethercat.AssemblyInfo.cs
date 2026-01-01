@@ -13,7 +13,7 @@ using System.Reflection;
 [assembly: System.Reflection.AssemblyCompanyAttribute("LS_Ethercat")]
 [assembly: System.Reflection.AssemblyConfigurationAttribute("Debug")]
 [assembly: System.Reflection.AssemblyFileVersionAttribute("1.0.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+553d5f2a30bb9e37c1f4024a5419d2c84c7f6501")]
+[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+3f6e22d0aa4bad52275edf23d02593523c9342d7")]
 [assembly: System.Reflection.AssemblyProductAttribute("LS_Ethercat")]
 [assembly: System.Reflection.AssemblyTitleAttribute("LS_Ethercat")]
 [assembly: System.Reflection.AssemblyVersionAttribute("1.0.0.0")]

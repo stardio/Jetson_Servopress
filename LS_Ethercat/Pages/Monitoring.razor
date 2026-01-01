@@ -1,0 +1,155 @@
+@page "/monitor"
+@using LS_Ethercat.Services
+@inject EtherCATService EtherCAT
+@inject IJSRuntime JS
+@implements IDisposable
+
+<div class="container mt-4">
+    <div class="d-flex justify-content-between align-items-center mb-4">
+        <div class="d-flex align-items-baseline">
+            <h2 class="mb-0">System Monitoring</h2>
+            <span class="ms-3 text-muted">BS-Automation</span>
+        </div>
+        <a href="/" class="btn btn-outline-secondary">Back to Control</a>
+    </div>
+
+    <!-- Current Position Display (Large) -->
+    <div class="row mb-4">
+        @for (int i = 0; i < EtherCATService.AxisCount; i++)
+        {
+            var axisIndex = i;
+            <div class="col-md-4">
+                <div class="card text-center shadow-sm">
+                    <div class="card-header bg-light fw-bold">
+                        Axis @((char)('X' + i)) Position
+                    </div>
+                    <div class="card-body">
+                        <h1 class="display-4 fw-bold text-primary mb-0">
+                            @EtherCAT.AxesStatus[axisIndex].CurrentPosition
+                        </h1>
+                    </div>
+                </div>
+            </div>
+        }
+    </div>
+
+    <!-- Real-time Position Graph -->
+    <div class="card mb-4">
+        <div class="card-header">Real-time Graphs</div>
+        <div class="card-body">
+            <div class="row">
+                <div class="col-md-4">
+                    <h6 class="text-center">Position</h6>
+                    <div style="height: 300px;"><canvas id="positionChart"></canvas></div>
+                </div>
+                <div class="col-md-4">
+                    <h6 class="text-center">Velocity</h6>
+                    <div style="height: 300px;"><canvas id="velocityChart"></canvas></div>
+                </div>
+                <div class="col-md-4">
+                    <h6 class="text-center">Torque (0.1%)</h6>
+                    <div style="height: 300px;"><canvas id="torqueChart"></canvas></div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Digital I/O Status -->
+    <div class="card mb-4">
+        <div class="card-header">Digital I/O Status (Bit 0 ~ 15)</div>
+        <div class="card-body">
+            <div class="table-responsive">
+                <h6 class="text-muted mb-2">Digital Inputs (DI) - <span class="text-success">● ON</span></h6>
+                <table class="table table-bordered text-center align-middle mb-4">
+                    <thead class="table-light">
+                        <tr>
+                            <th style="width: 80px;">Axis</th>
+                            @for(int i=0; i<16; i++) { <th style="font-size: 0.8rem;">@i</th> }
+                        </tr>
+                    </thead>
+                    <tbody>
+                        @for (int i = 0; i < EtherCATService.AxisCount; i++)
+                        {
+                            var axis = i;
+                            <tr>
+                                <td class="fw-bold">Axis @((char)('X' + i))</td>
+                                @for(int b=0; b<16; b++)
+                                {
+                                    var isOn = (EtherCAT.DigitalInputs[axis] & (1 << b)) != 0;
+                                    <td>
+                                        <div style="width: 16px; height: 16px; border-radius: 50%; background-color: @(isOn ? "#198754" : "#e9ecef"); border: 1px solid #ced4da; margin: 0 auto;" title="DI Bit @b: @(isOn ? "ON" : "OFF")"></div>
+                                    </td>
+                                }
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+
+                <h6 class="text-muted mb-2">Digital Outputs (DO) - <span class="text-danger">● ON</span></h6>
+                <table class="table table-bordered text-center align-middle mb-0">
+                    <thead class="table-light">
+                        <tr>
+                            <th style="width: 80px;">Axis</th>
+                            @for(int i=0; i<16; i++) { <th style="font-size: 0.8rem;">@i</th> }
+                        </tr>
+                    </thead>
+                    <tbody>
+                        @for (int i = 0; i < EtherCATService.AxisCount; i++)
+                        {
+                            var axis = i;
+                            <tr>
+                                <td class="fw-bold">Axis @((char)('X' + i))</td>
+                                @for(int b=0; b<16; b++)
+                                {
+                                    var isOn = (EtherCAT.DigitalOutputs[axis] & (1 << b)) != 0;
+                                    <td>
+                                        <div style="width: 16px; height: 16px; border-radius: 50%; background-color: @(isOn ? "#dc3545" : "#e9ecef"); border: 1px solid #ced4da; margin: 0 auto;" title="DO Bit @b: @(isOn ? "ON" : "OFF")"></div>
+                                    </td>
+                                }
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+</div>
+
+@code {
+    private System.Threading.Timer? timer;
+
+    protected override void OnInitialized()
+    {
+        // 차트 및 UI 갱신 (100ms 주기)
+        timer = new System.Threading.Timer(_ => InvokeAsync(async () => 
+        {
+            // 연결된 경우 DI/DO 상태 읽기
+            if (EtherCAT.IsConnected)
+            {
+                for(int i=0; i<EtherCAT.ActiveAxisCount; i++)
+                {
+                    await EtherCAT.ReadDigitalIoAsync(i);
+                }
+            }
+
+            await JS.InvokeVoidAsync("updateMonitorData", 
+                EtherCAT.AxesStatus[0].CurrentPosition, 
+                EtherCAT.AxesStatus[1].CurrentPosition, 
+                EtherCAT.AxesStatus[2].CurrentPosition,
+                EtherCAT.ActualVelocities[0],
+                EtherCAT.ActualVelocities[1],
+                EtherCAT.ActualVelocities[2],
+                EtherCAT.ActualTorques[0],
+                EtherCAT.ActualTorques[1],
+                EtherCAT.ActualTorques[2]);
+            StateHasChanged();
+        }), null, 0, 100);
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (firstRender) await JS.InvokeVoidAsync("initMonitorCharts");
+    }
+
+    public void Dispose() => timer?.Dispose();
+}

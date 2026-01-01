@@ -4,7 +4,10 @@
 
 <div class="container mt-4">
     <div class="d-flex justify-content-between align-items-center mb-4">
-        <h2>Drive Parameters Settings</h2>
+        <div class="d-flex align-items-baseline">
+            <h2 class="mb-0">Drive Parameters Settings</h2>
+            <span class="ms-3 text-muted">BS-Automation</span>
+        </div>
         <a href="/" class="btn btn-outline-secondary">Back to Control</a>
     </div>
     
@@ -78,6 +81,14 @@
                             {
                                 var axis = i;
                                 <td><input type="number" class="form-control text-center" @bind="EtherCAT.AxesParameters[axis].SoftLimitMax" /></td>
+                            }
+                        </tr>
+                        <tr>
+                            <td class="text-start"><strong>Max Torque</strong><br/><small class="text-muted">0x6072 (0.1%)</small></td>
+                            @for(int i=0; i<EtherCATService.AxisCount; i++)
+                            {
+                                var axis = i;
+                                <td><input type="number" class="form-control text-center" @bind="EtherCAT.AxesParameters[axis].MaxTorque" /></td>
                             }
                         </tr>
                         <tr>

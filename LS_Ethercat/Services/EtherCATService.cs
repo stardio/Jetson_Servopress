@@ -30,6 +30,11 @@ public class EtherCATService : IDisposable
 
     public ServoStatus[] AxesStatus { get; } = Enumerable.Range(0, AxisCount).Select(_ => new ServoStatus()).ToArray();
     
+    public uint[] DigitalInputs { get; } = new uint[AxisCount];
+    public uint[] DigitalOutputs { get; } = new uint[AxisCount];
+    public int[] ActualVelocities { get; } = new int[AxisCount];
+    public short[] ActualTorques { get; } = new short[AxisCount];
+    
     private readonly object _logLock = new();
     private readonly List<string> _logs = new();
     public List<string> Logs { get { lock (_logLock) return new List<string>(_logs); } }
@@ -315,9 +320,13 @@ public class EtherCATService : IDisposable
                                 for (int i = 0; i < _activeAxisCount; i++)
                                 {
                                     // Read TxPDO (Slave -> Master)
-                                    ushort sw = *(ushort*)(p + inputBase + (i * 6));
+                                    // [수정] TxPDO 크기 변경: 6바이트 -> 12바이트 (Status 2 + Pos 4 + Vel 4 + Tor 2)
+                                    int offset = inputBase + (i * 12);
+                                    ushort sw = *(ushort*)(p + offset);
                                     AxesStatus[i].Statusword = sw;
-                                    AxesStatus[i].CurrentPosition = *(int*)(p + inputBase + (i * 6) + 2);
+                                    AxesStatus[i].CurrentPosition = *(int*)(p + offset + 2);
+                                    ActualVelocities[i] = *(int*)(p + offset + 6);
+                                    ActualTorques[i] = *(short*)(p + offset + 10);
                                     AxesStatus[i].LastUpdate = DateTime.Now;
                                     UpdateStatusFlags(i, sw);
                                 }
@@ -334,6 +343,7 @@ public class EtherCATService : IDisposable
                                 Task.Run(async () =>
                                 {
                                     try { await ReadStatusAsync(axisIdx); }
+                                    catch (Exception ex) { AddLog($"❌ 상태 조회 오류: {ex.Message}"); }
                                     finally { _isReadingErrorCode[axisIdx] = false; }
                                 });
                             }
@@ -560,6 +570,18 @@ public class EtherCATService : IDisposable
         AddLog($"[Axis {axis}] {GetDriveStatusSummary(axis)} ,, OpMode: {ReadU8(slave, 0x6061, 0)}");
     }
 
+    public async Task ReadDigitalIoAsync(int axis)
+    {
+        if (axis >= _activeAxisCount) return;
+        ushort slave = (ushort)(axis + 1);
+        
+        await Task.Run(() => 
+        {
+            DigitalInputs[axis] = ReadU32(slave, 0x60FD, 0x01);
+            DigitalOutputs[axis] = ReadU32(slave, 0x60FE, 0x01);
+        });
+    }
+
     public async Task ApplyParametersAsync(int axis)
     {
         if (axis >= _activeAxisCount)
@@ -586,6 +608,9 @@ public class EtherCATService : IDisposable
         ok &= WriteU32(slave, 0x607D, 0x01, unchecked((uint)p.SoftLimitMin));
         ok &= WriteU32(slave, 0x607D, 0x02, unchecked((uint)p.SoftLimitMax));
 
+        // 4. Max Torque (0x6072)
+        ok &= WriteU16(slave, 0x6072, 0x00, p.MaxTorque);
+
         if (ok) AddLog($"✅ [Axis {axis}] 파라미터 적용 완료");
         else AddLog($"⚠️ [Axis {axis}] 일부 파라미터 적용 실패 (로그 확인)");
     }
@@ -610,6 +635,9 @@ public class EtherCATService : IDisposable
         p.SoftLimitMin = (int)ReadU32(slave, 0x607D, 0x01);
         p.SoftLimitMax = (int)ReadU32(slave, 0x607D, 0x02);
 
+        // 4. Max Torque (0x6072)
+        p.MaxTorque = ReadU16(slave, 0x6072, 0x00);
+
         AddLog($"✅ [Axis {axis}] 파라미터 읽기 완료");
     }
 
@@ -633,6 +661,144 @@ public class EtherCATService : IDisposable
         {
              AddLog($"❌ [Axis {axis}] EEPROM 저장 실패");
         }
+    }
+
+    // [Auto Mode Logic]
+    public int CurrentSequenceStep { get; private set; } = -1;
+    public int CurrentLoopCount { get; private set; } = 0;
+    public int TotalLoopCount { get; private set; } = 0;
+    private bool _stopSequenceRequested;
+    private bool _pauseSequenceRequested;
+    private TaskCompletionSource? _pauseTcs;
+
+    public async Task StartSequenceAsync(List<MotionStep> steps, int loopCount)
+    {
+        if (_activeAxisCount == 0) 
+        {
+            AddLog("❌ 연결된 축이 없어 시퀀스를 시작할 수 없습니다.");
+            return;
+        }
+        
+        _stopSequenceRequested = false;
+        _pauseSequenceRequested = false;
+        _pauseTcs = null;
+
+        TotalLoopCount = loopCount;
+        CurrentLoopCount = 0;
+
+        AddLog($"[Auto] 시퀀스 시작 (총 {steps.Count} 단계, 반복: {(loopCount == 0 ? "무한" : loopCount + "회")})");
+
+        try 
+        {
+            int currentLoop = 0;
+            while (!_stopSequenceRequested)
+            {
+                if (loopCount > 0 && currentLoop >= loopCount) break;
+                currentLoop++;
+                CurrentLoopCount = currentLoop;
+                OnStatusUpdated?.Invoke();
+                if (loopCount == 0 || loopCount > 1) AddLog($"[Auto] --- Loop {currentLoop} ---");
+
+                foreach (var step in steps)
+                {
+                    if (_stopSequenceRequested) break;
+
+                    // Handle Pause
+                    if (_pauseSequenceRequested)
+                    {
+                        AddLog($"[Auto] 일시 정지 중...");
+                        _pauseTcs = new TaskCompletionSource();
+                        await _pauseTcs.Task;
+                        _pauseTcs = null;
+                        AddLog($"[Auto] 재개됨");
+                    }
+                    
+                    if (_stopSequenceRequested) break;
+
+                    await ExecuteStepAsync(step);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            AddLog($"[Auto] Sequence Error: {ex.Message}");
+        }
+        finally
+        {
+            CurrentSequenceStep = -1;
+            CurrentLoopCount = 0;
+            TotalLoopCount = 0;
+            AddLog("[Auto] 시퀀스 종료");
+            OnStatusUpdated?.Invoke();
+        }
+    }
+
+    public async Task ExecuteStepAsync(MotionStep step)
+    {
+        CurrentSequenceStep = step.StepNo;
+        OnStatusUpdated?.Invoke();
+
+        AddLog($"[Auto] Step {step.StepNo} 이동 시작 (Vel:{step.Velocity})...");
+
+        // [추가] DI 대기 로직
+        if (step.UseDiWait && _activeAxisCount > 0)
+        {
+            // [변경] Bit No와 State를 사용하여 마스크와 목표값 계산
+            uint mask = (uint)(1 << step.DiWaitBit);
+            uint targetVal = (step.DiWaitState == 1) ? mask : 0;
+
+            AddLog($"[Auto] Step {step.StepNo} DI 대기 중 (Bit: {step.DiWaitBit}, State: {step.DiWaitState})...");
+            while (!_stopSequenceRequested)
+            {
+                // Axis 0 (Slave 1)의 DI 읽기 (0x60FD:01 - Physical Inputs)
+                // SDO Polling 방식 (100ms 주기)
+                uint currentDi = ReadU32(1, 0x60FD, 0x01);
+                
+                if ((currentDi & mask) == targetVal)
+                {
+                    AddLog($"[Auto] DI 조건 만족 (Current: 0x{currentDi:X})");
+                    break;
+                }
+                await Task.Delay(100);
+            }
+            if (_stopSequenceRequested) return;
+        }
+
+        // [추가] 이동 전 DO 제어 (Axis 0 기준)
+        if (_activeAxisCount > 0) await SetDigitalOutputAsync(0, step.DoBefore);
+
+        var tasks = new List<Task>();
+        // 각 축별 Target이 설정되어 있다고 가정. 
+        if (_activeAxisCount > 0) tasks.Add(MoveToPositionAsync(0, step.TargetX, step.Velocity));
+        if (_activeAxisCount > 1) tasks.Add(MoveToPositionAsync(1, step.TargetY, step.Velocity));
+        if (_activeAxisCount > 2) tasks.Add(MoveToPositionAsync(2, step.TargetZ, step.Velocity));
+
+        await Task.WhenAll(tasks);
+
+        if (step.DwellTimeMs > 0)
+        {
+            AddLog($"[Auto] Dwell {step.DwellTimeMs}ms...");
+            await Task.Delay(step.DwellTimeMs);
+        }
+
+        // [추가] 이동 후 DO 제어 (Axis 0 기준)
+        if (_activeAxisCount > 0) await SetDigitalOutputAsync(0, step.DoAfter);
+    }
+
+    public void StopSequence()
+    {
+        _stopSequenceRequested = true;
+        _pauseTcs?.TrySetResult(); // Unblock pause
+        for(int i=0; i<_activeAxisCount; i++) StopMotion(i);
+        AddLog("[Auto] 시퀀스 정지 요청됨");
+    }
+
+    public void PauseSequence() => _pauseSequenceRequested = true;
+
+    public void ResumeSequence()
+    {
+        _pauseSequenceRequested = false;
+        _pauseTcs?.TrySetResult();
     }
 
     public async Task MoveToPositionAsync(int axis, int targetPos, int velocity)
@@ -694,6 +860,20 @@ public class EtherCATService : IDisposable
             }
         }
         catch (OperationCanceledException) { /* 무시 */ }
+    }
+
+    public async Task SetDigitalOutputAsync(int axis, uint value)
+    {
+        if (axis >= _activeAxisCount) return;
+        ushort slave = (ushort)(axis + 1);
+        
+        await Task.Run(() => 
+        {
+            // 0x60FE:02 (Physical Output Mask) - 출력을 허용하도록 마스크 설정 (All 1)
+            WriteU32(slave, 0x60FE, 0x02, 0xFFFFFFFF);
+            // 0x60FE:01 (Physical Outputs) - 실제 출력 값 쓰기
+            WriteU32(slave, 0x60FE, 0x01, value);
+        });
     }
 
     public async Task JogMoveAsync(int axis, int velocity, bool positive)
@@ -839,11 +1019,13 @@ public class EtherCATService : IDisposable
         if (!WriteU32(slave, 0x1600, 0x02, 0x607A0020)) return false;
         if (!WriteU8(slave, 0x1600, 0x00, 2)) return false; // 2개 객체 확정
 
-        // TxPDO (0x1A00) 구성: Statusword(16bit) + Actual Position(32bit)
+        // TxPDO (0x1A00) 구성: Statusword(16bit) + Actual Position(32bit) + Actual Velocity(32bit) + Actual Torque(16bit)
         if (!WriteU8(slave, 0x1A00, 0x00, 0)) return false; // 기존 매핑 삭제
         if (!WriteU32(slave, 0x1A00, 0x01, 0x60410010)) return false;
         if (!WriteU32(slave, 0x1A00, 0x02, 0x60640020)) return false;
-        if (!WriteU8(slave, 0x1A00, 0x00, 2)) return false; // 2개 객체 확정
+        if (!WriteU32(slave, 0x1A00, 0x03, 0x606C0020)) return false; // Velocity
+        if (!WriteU32(slave, 0x1A00, 0x04, 0x60770010)) return false; // Torque
+        if (!WriteU8(slave, 0x1A00, 0x00, 4)) return false; // 4개 객체 확정
 
         // [3단계] 작성한 명부를 드라이브에 등록
         if (!WriteU16(slave, 0x1C12, 0x01, 0x1600)) return false; // Rx 등록
@@ -1037,4 +1219,20 @@ public class ServoParameters
     // 기본값: 범위 제한 없음 (INT32 Min/Max)
     public int SoftLimitMin { get; set; } = int.MinValue; 
     public int SoftLimitMax { get; set; } = int.MaxValue;
+    public ushort MaxTorque { get; set; } = 3000; // 300.0%
+}
+
+public class MotionStep
+{
+    public int StepNo { get; set; }
+    public int TargetX { get; set; }
+    public int TargetY { get; set; }
+    public int TargetZ { get; set; }
+    public int Velocity { get; set; } = 10000;
+    public int DwellTimeMs { get; set; } = 0;
+    public uint DoBefore { get; set; } = 0; // [추가] 이동 전 DO 출력 값
+    public uint DoAfter { get; set; } = 0;  // [추가] 이동 후 DO 출력 값
+    public bool UseDiWait { get; set; } = false; // [추가] DI 대기 사용 여부
+    public int DiWaitBit { get; set; } = 0;      // [추가] DI 대기 비트 번호 (0~31)
+    public int DiWaitState { get; set; } = 1;    // [추가] DI 대기 상태 (0 or 1)
 }
