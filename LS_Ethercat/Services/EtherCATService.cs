@@ -17,8 +17,10 @@ public class EtherCATService : IDisposable
     private GCHandle _ioMapHandle;
     private Task? _cyclicTask;
     private CancellationTokenSource? _cts;
+    private CancellationTokenSource? _moveCts; // 이동 명령 취소용 토큰
     private ushort _currentControlword;
     public ushort CurrentControlword => _currentControlword;
+    private bool _isReadingErrorCode;
 
     public ServoStatus Status { get; } = new();
     private readonly object _logLock = new();
@@ -26,6 +28,9 @@ public class EtherCATService : IDisposable
     public List<string> Logs { get { lock (_logLock) return new List<string>(_logs); } }
     public bool IsConnected => _isInitialized;
     public event Action? OnStatusUpdated;
+
+    // [추가] 요청하신 형식대로 상태를 표시하는 속성 (UI 바인딩용)
+    public string DriveStatusSummary => $"Statusword: 0x{Status.Statusword:X4} ,, Controlword: 0x{_currentControlword:X4} ,, Error Code: 0x{Status.ErrorCode:X4}";
 
     public void AddLogEntry(string msg) => AddLog(msg);
 
@@ -286,19 +291,17 @@ public class EtherCATService : IDisposable
                                 UpdateStatusFlags(sw);
                             }
                         }
-                        SoemInterop.ec_send_processdata();
-                        SoemInterop.ec_receive_processdata(2000);
-                    }
-                    unsafe
-                    {
-                        fixed (byte* p = _ioMap)
+
+                        // [추가] Fault 발생 시 ErrorCode가 0이라면 자동으로 읽어옵니다.
+                        // CS4004 에러 수정: unsafe 블록 밖으로 이동
+                        if (Status.IsFault && Status.ErrorCode == 0 && !_isReadingErrorCode)
                         {
-                            ushort sw = *(ushort*)(p + 6);
-                            Status.Statusword = sw;
-                            Status.CurrentPosition = *(int*)(p + 8);
-                            // Status.CurrentVelocity = *(int*)(p + 12); // Velocity removed from PDO
-                            Status.LastUpdate = DateTime.Now;
-                            UpdateStatusFlags(sw);
+                            _isReadingErrorCode = true;
+                            Task.Run(async () =>
+                            {
+                                try { await ReadStatusAsync(); }
+                                finally { _isReadingErrorCode = false; }
+                            });
                         }
                     }
                     OnStatusUpdated?.Invoke();
@@ -432,6 +435,14 @@ public class EtherCATService : IDisposable
             AddLog("❌ Homing Mode 설정 실패");
             return false;
         }
+
+        // [추가] Homing Method 명시적 설정 (35 = 현재 위치를 원점으로 설정)
+        // 이 설정이 없으면 드라이브 기본값(보통 33/34: Z상 검출)으로 동작하여 모터가 회전할 수 있음
+        if (!WriteU8(1, 0x6098, 0, 35))
+        {
+            AddLog("❌ Homing Method(0x6098) 설정 실패");
+            return false;
+        }
         
         // 모드 변경 대기
         await Task.Delay(200);
@@ -464,6 +475,19 @@ public class EtherCATService : IDisposable
             {
                 AddLog("✅ 원점 복귀 완료 (Homing Attained)");
                 _currentControlword = 0x0F; // Stop Homing bit, keep enabled
+
+                // [수정] Homing 완료 후 위치 제어(CSP) 모드로 복귀해야 다시 이동 가능
+                // 1. 현재 위치를 목표 위치로 동기화 (급발진 방지)
+                Status.TargetPosition = Status.CurrentPosition;
+
+                // 2. CSP 모드(8)로 전환
+                AddLog("CSP 모드(8)로 복귀 중...");
+                if (WriteU8(1, 0x6060, 0, 8))
+                {
+                    await Task.Delay(200); // 모드 전환 대기
+                }
+                else AddLog("❌ CSP 모드 설정 실패");
+
                 return true;
             }
             await Task.Delay(100);
@@ -489,7 +513,7 @@ public class EtherCATService : IDisposable
         ushort alStatus = GetHardwareAlStatus(1);
 
         AddLog($"[상태 조회] ErrorCode: 0x{errCode:X4}, ALStatus: 0x{alStatus:X4}");
-        AddLog($"[상태 조회] Statusword: 0x{Status.Statusword:X4}, Controlword: 0x{_currentControlword:X4}, OpMode: {ReadU8(1, 0x6061, 0)}");
+        AddLog($"[상태 조회] {DriveStatusSummary} ,, OpMode: {ReadU8(1, 0x6061, 0)}");
     }
 
     public async Task MoveToPositionAsync(int targetPos, int velocity)
@@ -500,6 +524,11 @@ public class EtherCATService : IDisposable
             return;
         }
 
+        // 기존 이동 명령이 있다면 취소
+        _moveCts?.Cancel();
+        _moveCts = new CancellationTokenSource();
+        var token = _moveCts.Token;
+
         AddLog($"이동 시작: {Status.TargetPosition} -> {targetPos} (속도: {velocity})");
         
         // 현재 지령 위치에서 시작 (튀는 현상 방지)
@@ -507,25 +536,34 @@ public class EtherCATService : IDisposable
         double step = (double)velocity / 1000.0; // counts per ms (1ms 주기 가정)
         if (step < 0.1) step = 0.1;
 
-        while (Math.Abs(currentProfilePos - targetPos) > step)
+        try
         {
-            if (_cts == null || _cts.IsCancellationRequested) break;
+            while (Math.Abs(currentProfilePos - targetPos) > step)
+            {
+                if (token.IsCancellationRequested) break;
 
-            if (currentProfilePos < targetPos) currentProfilePos += step;
-            else currentProfilePos -= step;
+                if (currentProfilePos < targetPos) currentProfilePos += step;
+                else currentProfilePos -= step;
 
-            Status.TargetPosition = (int)currentProfilePos;
-            await Task.Delay(1);
+                Status.TargetPosition = (int)currentProfilePos;
+                await Task.Delay(1, token);
+            }
+            
+            if (!token.IsCancellationRequested)
+            {
+                Status.TargetPosition = targetPos;
+                AddLog("✅ 이동 완료");
+            }
         }
-        
-        Status.TargetPosition = targetPos;
-        AddLog("✅ 이동 완료");
+        catch (OperationCanceledException) { /* 무시 */ }
     }
 
     public void StopMotion()
     {
+        // 이동 루프 취소
+        _moveCts?.Cancel();
         Status.TargetPosition = Status.CurrentPosition;
-        AddLog("🛑 정지 (Target = Current)");
+        AddLog("🛑 즉시 정지 (Target = Current)");
     }
 
     private void AddLog(string msg)
@@ -545,6 +583,10 @@ public class EtherCATService : IDisposable
         Status.IsSwitchedOn = (sw & (1 << 1)) != 0;
         Status.IsOperationEnabled = (sw & (1 << 2)) != 0;
         Status.IsFault = (sw & (1 << 3)) != 0;
+        
+        // [추가] Fault 상태가 해제되면 ErrorCode도 초기화
+        if (!Status.IsFault) Status.ErrorCode = 0;
+
         Status.IsVoltageEnabled = (sw & (1 << 4)) != 0;
         Status.IsQuickStop = (sw & (1 << 5)) != 0;
         Status.IsSwitchOnDisabled = (sw & (1 << 6)) != 0;

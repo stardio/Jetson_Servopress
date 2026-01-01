@@ -22,5 +22,58 @@
         <a class="dismiss">✖</a>
     </div>
     <script src="_framework/blazor.server.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <script>
+        let posChart = null;
+
+        window.initChart = () => {
+            const ctx = document.getElementById('positionChart');
+            if (!ctx) return;
+
+            // 기존 차트가 있으면 파괴 (페이지 이동 후 복귀 시 중복 방지)
+            if (posChart) {
+                posChart.destroy();
+            }
+
+            posChart = new Chart(ctx, {
+                type: 'line',
+                data: {
+                    labels: Array(50).fill(''), // X축 라벨 (공백)
+                    datasets: [{
+                        label: 'Actual Pos',
+                        data: Array(50).fill(0),
+                        borderColor: 'rgb(75, 192, 192)',
+                        tension: 0.1,
+                        pointRadius: 0
+                    },
+                    {
+                        label: 'Target Pos',
+                        data: Array(50).fill(0),
+                        borderColor: 'rgb(255, 99, 132)',
+                        borderDash: [5, 5],
+                        tension: 0.1,
+                        pointRadius: 0
+                    }]
+                },
+                options: {
+                    animation: false,
+                    responsive: true,
+                    maintainAspectRatio: false,
+                    scales: { y: { beginAtZero: false } }
+                }
+            });
+        };
+
+        window.updateChartData = (actual, target) => {
+            if (!posChart) return;
+            
+            const data = posChart.data;
+            data.datasets[0].data.push(actual);
+            data.datasets[1].data.push(target);
+            data.datasets[0].data.shift();
+            data.datasets[1].data.shift();
+            posChart.update();
+        };
+    </script>
 </body>
 </html>

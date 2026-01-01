@@ -2,7 +2,9 @@
 @using LS_Ethercat.Services
 @using LS_Ethercat.L7NHServo
 @using LS_Ethercat.NativeInterop
+@using Microsoft.JSInterop
 @inject EtherCATService EtherCAT
+@inject IJSRuntime JS
 
 <div class="container mt-4">
     <h2 class="mb-4">L7NH EtherCAT Servo Control</h2>
@@ -32,9 +34,7 @@
                 <div class="card-body">
                     <ul class="list-group list-group-flush">
                         <li class="list-group-item"><strong>State:</strong> @EtherCAT.Status.State</li>
-                        <li class="list-group-item"><strong>Statusword:</strong> 0x@EtherCAT.Status.Statusword.ToString("X4")</li>
-                        <li class="list-group-item"><strong>Controlword:</strong> 0x@EtherCAT.CurrentControlword.ToString("X4")</li>
-                        <li class="list-group-item"><strong>Error Code:</strong> 0x@EtherCAT.Status.ErrorCode.ToString("X4")</li>
+                        <li class="list-group-item">@EtherCAT.DriveStatusSummary</li>
                         <li class="list-group-item"><strong>Position:</strong> @EtherCAT.Status.CurrentPosition</li>
                     </ul>
                     <div class="mt-3">
@@ -56,6 +56,7 @@
                         <button class="btn btn-warning" @onclick="ServoOff" disabled="@(!EtherCAT.IsConnected)">Servo OFF</button>
                         <button class="btn btn-danger" @onclick="FaultReset" disabled="@(!EtherCAT.IsConnected)">Fault Reset</button>
                         <button class="btn btn-info" @onclick="ReadStatus" disabled="@(!EtherCAT.IsConnected)">Read Status</button>
+                        <button class="btn btn-dark" @onclick="Homing" disabled="@(!EtherCAT.Status.IsOperationEnabled)">Homing (원점)</button>
                     </div>
                     <hr />
                     <!-- 이동 제어 -->
@@ -75,6 +76,17 @@
     </div>
 
     <!-- 4. 로그 -->
+    <!-- 4. 실시간 위치 그래프 -->
+    <div class="card mb-3">
+        <div class="card-header">Real-time Position Graph</div>
+        <div class="card-body">
+            <div style="height: 300px;">
+                <canvas id="positionChart"></canvas>
+            </div>
+        </div>
+    </div>
+
+    <!-- 5. 로그 -->
     <div class="card">
         <div class="card-header">System Logs</div>
         <div class="card-body bg-light" style="height: 200px; overflow-y: auto;">
@@ -99,13 +111,25 @@
         if (adapters.Any()) selectedAdapter = adapters.First().Name;
 
         // UI 갱신 타이머 (100ms 주기)
-        timer = new System.Threading.Timer(_ => InvokeAsync(StateHasChanged), null, 0, 100);
+        timer = new System.Threading.Timer(_ => InvokeAsync(() => 
+        {
+            JS.InvokeVoidAsync("updateChartData", EtherCAT.Status.CurrentPosition, EtherCAT.Status.TargetPosition);
+            StateHasChanged();
+        }), null, 0, 100);
     }
 
     private async Task Connect()
     {
         if (!string.IsNullOrEmpty(selectedAdapter))
             await EtherCAT.ConnectAsync(selectedAdapter);
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (firstRender)
+        {
+            await JS.InvokeVoidAsync("initChart");
+        }
     }
 
     private void Disconnect() => EtherCAT.Disconnect();
@@ -115,6 +139,7 @@
     private async Task ServoOff() => await EtherCAT.ServoOffAsync();
     private async Task FaultReset() => await EtherCAT.FaultResetAsync();
     private async Task ReadStatus() => await EtherCAT.ReadStatusAsync();
+    private async Task Homing() => await EtherCAT.PerformHomingAsync();
     
     // 이동 명령
     private async Task Move() => await EtherCAT.MoveToPositionAsync(targetPos, velocity);

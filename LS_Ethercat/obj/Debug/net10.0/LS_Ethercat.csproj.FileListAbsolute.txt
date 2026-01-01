@@ -34,3 +34,4 @@ D:\EtherCat_LS\LS_Ethercat\obj\Debug\net10.0\ref\LS_Ethercat.dll
 D:\EtherCat_LS\LS_Ethercat\bin\Debug\net10.0\lib\native\Packet.dll
 D:\EtherCat_LS\LS_Ethercat\bin\Debug\net10.0\lib\native\soem.dll
 D:\EtherCat_LS\LS_Ethercat\bin\Debug\net10.0\lib\native\wpcap.dll
+D:\EtherCat_LS\LS_Ethercat\obj\Debug\net10.0\LS_Ethercat.sourcelink.json
