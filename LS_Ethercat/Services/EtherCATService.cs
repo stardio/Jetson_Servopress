@@ -1,6 +1,7 @@
 using LS_Ethercat.NativeInterop;
 using LS_Ethercat.L7NHServo;
 using System.Runtime.InteropServices;
+using System.Net.NetworkInformation;
 
 namespace LS_Ethercat.Services;
 
@@ -48,7 +49,25 @@ public class EtherCATService : IDisposable
     public List<NetworkAdapter> GetNetworkAdapters()
     {
         AddLog("네트워크 어댑터 검색 중...");
-        var adapters = NpcapInterop.GetNetworkAdapters();
+        List<NetworkAdapter> adapters;
+
+        if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+        {
+            adapters = NpcapInterop.GetNetworkAdapters();
+        }
+        else
+        {
+            adapters = NetworkInterface.GetAllNetworkInterfaces()
+                .Where(n => n.NetworkInterfaceType != NetworkInterfaceType.Loopback)
+                .Select((n, idx) => new NetworkAdapter
+                {
+                    Index = idx,
+                    Name = n.Name,
+                    Description = n.Description
+                })
+                .ToList();
+        }
+
         AddLog($"발견된 어댑터: {adapters.Count}개");
         return adapters;
     }

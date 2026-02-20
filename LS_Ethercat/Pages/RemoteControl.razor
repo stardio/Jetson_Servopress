@@ -1,0 +1,229 @@
+@page "/remote"
+@using LS_Ethercat.Services
+@inject JetsonApiClient Api
+
+<div class="container mt-4">
+    <div class="d-flex justify-content-between align-items-center mb-4">
+        <h2 class="mb-0">Jetson Remote Control</h2>
+        <a href="/" class="btn btn-outline-secondary">Back</a>
+    </div>
+
+    <div class="card mb-3">
+        <div class="card-header">Backend Endpoint</div>
+        <div class="card-body">
+            <div class="input-group">
+                <span class="input-group-text">URL</span>
+                <input class="form-control" @bind="baseUrl" placeholder="http://192.168.0.50:5000" />
+                <button class="btn btn-outline-primary" @onclick="ApplyBaseUrl">Apply</button>
+                <button class="btn btn-outline-success" @onclick="CheckHealth">Health</button>
+                <button class="btn btn-outline-info" @onclick="LoadAdapters">Adapters</button>
+            </div>
+            <div class="small text-muted mt-2">@healthMessage</div>
+        </div>
+    </div>
+
+    <div class="card mb-3">
+        <div class="card-header">Connect</div>
+        <div class="card-body">
+            <div class="input-group mb-2">
+                <select class="form-select" @bind="selectedAdapter">
+                    @foreach (var a in adapters)
+                    {
+                        <option value="@a.Name">@a.Description (@a.Name)</option>
+                    }
+                </select>
+                <button class="btn btn-primary" @onclick="Connect">Connect</button>
+                <button class="btn btn-danger" @onclick="Disconnect">Disconnect</button>
+            </div>
+            <div class="small text-muted">@connectMessage</div>
+        </div>
+    </div>
+
+    <div class="card mb-3">
+        <div class="card-header">Axis Command</div>
+        <div class="card-body">
+            <div class="row g-2 mb-2">
+                <div class="col-md-3">
+                    <label class="form-label">Target</label>
+                    <input type="number" class="form-control" @bind="target" />
+                </div>
+                <div class="col-md-3">
+                    <label class="form-label">Velocity</label>
+                    <input type="number" class="form-control" @bind="velocity" />
+                </div>
+                <div class="col-md-3 d-flex align-items-end">
+                    <div class="form-check">
+                        <input class="form-check-input" type="checkbox" @bind="relative" id="relativeMove" />
+                        <label class="form-check-label" for="relativeMove">Relative</label>
+                    </div>
+                </div>
+            </div>
+
+            <div class="small text-muted mb-2">Single-axis mode: Axis 0 (X) only</div>
+
+            <div class="btn-group mb-2">
+                <button class="btn btn-success" @onclick="ServoOn">Servo ON</button>
+                <button class="btn btn-warning" @onclick="ServoOff">Servo OFF</button>
+                <button class="btn btn-danger" @onclick="FaultReset">Fault Reset</button>
+                <button class="btn btn-dark" @onclick="Homing">Homing</button>
+                <button class="btn btn-primary" @onclick="Move">Move</button>
+                <button class="btn btn-secondary" @onclick="Stop">Stop</button>
+            </div>
+            <div class="small text-muted">@commandMessage</div>
+        </div>
+    </div>
+
+    <div class="card mb-3">
+        <div class="card-header d-flex justify-content-between align-items-center">
+            <span>Status</span>
+            <button class="btn btn-sm btn-outline-info" @onclick="RefreshStatus">Refresh</button>
+        </div>
+        <div class="card-body">
+            @if (status is null)
+            {
+                <div class="text-muted">No status loaded.</div>
+            }
+            else
+            {
+                <div class="mb-2"><strong>Connected:</strong> @status.IsConnected, <strong>Active Axis:</strong> @status.ActiveAxisCount</div>
+                <div class="table-responsive">
+                    <table class="table table-sm table-bordered">
+                        <thead>
+                            <tr>
+                                <th>Axis</th>
+                                <th>Active</th>
+                                <th>State</th>
+                                <th>Statusword</th>
+                                <th>Pos</th>
+                                <th>Target</th>
+                                <th>Vel</th>
+                                <th>Torque</th>
+                                <th>Fault</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            @foreach (var a in status.Axes.Where(x => x.Axis == 0))
+                            {
+                                <tr>
+                                    <td>@a.Axis</td>
+                                    <td>@a.IsActive</td>
+                                    <td>@a.State</td>
+                                    <td>0x@a.Statusword.ToString("X4")</td>
+                                    <td>@a.CurrentPosition</td>
+                                    <td>@a.TargetPosition</td>
+                                    <td>@a.ActualVelocity</td>
+                                    <td>@a.ActualTorque</td>
+                                    <td>@a.IsFault (0x@a.ErrorCode.ToString("X4"))</td>
+                                </tr>
+                            }
+                        </tbody>
+                    </table>
+                </div>
+            }
+        </div>
+    </div>
+
+    <div class="card">
+        <div class="card-header d-flex justify-content-between align-items-center">
+            <span>Logs</span>
+            <button class="btn btn-sm btn-outline-info" @onclick="RefreshLogs">Refresh</button>
+        </div>
+        <div class="card-body bg-light" style="height: 220px; overflow-y: auto;">
+            @foreach (var line in logs)
+            {
+                <div class="small text-muted">@line</div>
+            }
+        </div>
+    </div>
+</div>
+
+@code {
+    private string baseUrl = "http://127.0.0.1:5000";
+    private string healthMessage = string.Empty;
+    private string connectMessage = string.Empty;
+    private string commandMessage = string.Empty;
+
+    private List<AdapterItem> adapters = new();
+    private string selectedAdapter = string.Empty;
+
+    private const int Axis = 0;
+    private int target = 10000;
+    private int velocity = 5000;
+    private bool relative = false;
+
+    private RemoteStatus? status;
+    private List<string> logs = new();
+
+    protected override async Task OnInitializedAsync()
+    {
+        ApplyBaseUrl();
+        await CheckHealth();
+        await LoadAdapters();
+        await RefreshStatus();
+        await RefreshLogs();
+    }
+
+    private void ApplyBaseUrl()
+    {
+        Api.SetBaseUrl(baseUrl);
+        healthMessage = $"Target: {Api.BaseUrl}";
+    }
+
+    private async Task CheckHealth()
+    {
+        var (ok, message) = await Api.HealthAsync();
+        healthMessage = ok ? $"✅ {message}" : $"❌ {message}";
+    }
+
+    private async Task LoadAdapters()
+    {
+        adapters = await Api.GetAdaptersAsync();
+        if (adapters.Count > 0 && string.IsNullOrWhiteSpace(selectedAdapter))
+        {
+            selectedAdapter = adapters[0].Name;
+        }
+    }
+
+    private async Task Connect()
+    {
+        var (ok, message) = await Api.ConnectAsync(selectedAdapter);
+        connectMessage = ok ? "✅ Connected" : $"❌ {message}";
+        await RefreshStatus();
+        await RefreshLogs();
+    }
+
+    private async Task Disconnect()
+    {
+        var (ok, message) = await Api.DisconnectAsync();
+        connectMessage = ok ? "✅ Disconnected" : $"❌ {message}";
+        await RefreshStatus();
+        await RefreshLogs();
+    }
+
+    private async Task ServoOn() => await RunCommand(() => Api.ServoOnAsync(Axis));
+    private async Task ServoOff() => await RunCommand(() => Api.ServoOffAsync(Axis));
+    private async Task FaultReset() => await RunCommand(() => Api.FaultResetAsync(Axis));
+    private async Task Homing() => await RunCommand(() => Api.HomingAsync(Axis));
+    private async Task Stop() => await RunCommand(() => Api.StopAsync(Axis));
+
+    private async Task Move()
+        => await RunCommand(() => Api.MoveAsync(Axis, target, velocity, relative));
+
+    private async Task RunCommand(Func<Task<(bool ok, string message)>> command)
+    {
+        var (ok, message) = await command();
+        commandMessage = ok ? "✅ OK" : $"❌ {message}";
+        await RefreshStatus();
+        await RefreshLogs();
+    }
+
+    private async Task RefreshStatus()
+    {
+        status = await Api.GetStatusAsync();
+    }
+
+    private async Task RefreshLogs()
+    {
+        logs = await Api.GetLogsAsync();
+    }
+}
